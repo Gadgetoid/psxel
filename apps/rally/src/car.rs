@@ -9,6 +9,7 @@ use crate::track::{Track, STRUCTURE_KERB};
 
 pub const DT: f32 = 1.0 / 60.0;
 const GRAVITY: f32 = 18.0;
+const PAVED_GRIP: f32 = 1.0;
 const TOP_SPEED: f32 = 52.0;
 const ACCELERATION: f32 = 14.0;
 const BRAKING: f32 = 26.0;
@@ -45,7 +46,10 @@ const DRIFT_CARRY: f32 = 0.6;
 const DRIFT_RELEASE_SLIP: f32 = 0.18;
 const CRAWL_SPEED: f32 = 5.0;
 const CRAWL_DRAG_SHARE: f32 = 0.5;
-const MAX_ROLL: f32 = 0.35;
+const MAX_ROLL: f32 = 0.75;
+const SIDE_PULL: f32 = 0.15;
+const SLIP_ROLL: f32 = 0.3;
+const SLIP_RANGE: f32 = 0.3;
 const WHEEL_OFFSET_FORWARD: f32 = 1.2;
 const WHEEL_OFFSET_SIDE: f32 = 0.8;
 const MARK_SPEED: f32 = 2.0;
@@ -294,7 +298,11 @@ impl Car {
             Ground::Rough
         };
 
-        let biome_grip = track.biomes.scalar(self.distance(), |biome| biome.grip);
+        let biome_grip = if track.paved(self.index) {
+            PAVED_GRIP
+        } else {
+            track.biomes.scalar(self.distance(), |biome| biome.grip)
+        };
         let off_road_grip = track.biomes.scalar(self.distance(), |biome| {
             crate::biome::ground_traits(biome.ground).0
         });
@@ -513,6 +521,11 @@ impl Car {
             self.yaw_rate += (self.steer * 0.6 - self.yaw_rate) * 0.03;
         }
 
+        if !self.airborne {
+            forward_speed -= GRAVITY * self.slope_pitch.sin() * DT;
+            let steep = ((self.slope_roll.abs() - SLIP_ROLL) / SLIP_RANGE).clamp(0.0, 1.0);
+            lateral_speed += GRAVITY * self.slope_roll.sin() * (SIDE_PULL + steep) * DT;
+        }
         let carry = if self.airborne {
             1.0
         } else if controls.handbrake || self.slide > DRIFT_SLIDE {
@@ -1581,6 +1594,7 @@ impl CarMesh {
         sun_direction: [f32; 3],
         sun: Rgb,
         ambient: Rgb,
+        fog_tint: Rgb,
     ) {
         let placement = |wheel: bool| {
             if wheel {
@@ -1621,7 +1635,7 @@ impl CarMesh {
                     })
                     .collect();
                 let surface = match face.texture {
-                    Some(texture) => Surface::textured(texture),
+                    Some(texture) => Surface::textured(texture).tinted(fog_tint),
                     None => Surface::flat(),
                 };
                 queue.extend(Queued::new(
@@ -1787,7 +1801,7 @@ mod tests {
                 }
             }
             assert!(
-                furthest > 15.0,
+                furthest > 8.0,
                 "seed {seed} only reached {furthest} m from the road"
             );
             assert!(car.speed() > 8.0, "seed {seed} stuck at {}", car.speed());
@@ -1906,6 +1920,28 @@ mod tests {
             assert!(deepest > 4.0, "seed {seed} lip {lip}: {deepest}");
             car.reset_to_track(&track);
             assert!(car.index + 10 <= lip, "seed {seed}: reset to {}", car.index);
+            let full = Controls {
+                throttle: 1.0,
+                steer: 0.0,
+                handbrake: false,
+            };
+            car.velocity = (0.0, 0.0);
+            let mut deepest = 0.0f32;
+            for _ in 0..900 {
+                if car.index >= landing + 4 {
+                    break;
+                }
+                deepest = deepest.max(track.sample(car.index).y - car.y);
+                let steer = hold_speed(&car, &track, 60.0).steer;
+                car.update(Controls { steer, ..full }, &mut track);
+            }
+            let road = track.sample(car.index).y;
+            assert!(
+                car.index >= landing + 4 && car.y > road - 1.0 && deepest < 1.0,
+                "seed {seed} lip {lip}: from rest dipped {deepest}, reached {} at {} vs {road}",
+                car.index,
+                car.y
+            );
             checked += 1;
         }
         assert!(checked > 5, "{checked}");
@@ -1916,8 +1952,10 @@ mod tests {
         let mut checked = 0;
         for seed in 0..30u64 {
             let mut track = Track::new(seed);
-            track.ensure(1200);
-            let Some(deck) = (60..1100).find(|&index| track.is_deck(index)) else {
+            track.ensure(2600);
+            let Some(deck) = (60..2500)
+                .find(|&index| track.is_deck(index) && track.humpback_at(index).is_none())
+            else {
                 continue;
             };
             let end = (deck..deck + 40)

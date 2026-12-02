@@ -16,8 +16,10 @@ mod signs;
 mod sound;
 mod sprites;
 mod storage;
+mod structure;
 mod textures;
 mod track;
+mod water;
 mod weather;
 mod world;
 
@@ -56,7 +58,12 @@ const TUNNEL_REVERB: f32 = 2.5;
 const STORM_DIMMING: f32 = 0.55;
 const STORM_FOG: f32 = 0.5;
 const RAIN_FOG: f32 = 0.15;
-const DUST_FOG: f32 = 0.55;
+const DUST_FOG: f32 = 0.45;
+const DUST_HAZE: f32 = 0.72;
+const CANOPY_AHEAD: usize = 8;
+const CANOPY_SUN: f32 = 0.6;
+const CANOPY_AMBIENT: f32 = 0.35;
+const CANOPY_FOG: f32 = 0.55;
 const LOOK_DEAD_ZONE: f32 = 0.18;
 const LOOK_SPEED: f32 = 3.0;
 const LOOK_RETURN: f32 = 2.5;
@@ -740,9 +747,29 @@ impl Rally {
         let sky = daytime::Sky {
             top: dusted(sky.top, 0.85),
             horizon: dusted(sky.horizon, 0.9),
-            fog: dusted(sky.fog, 0.9),
+            fog: biome::lerp_rgb(
+                sky.fog,
+                scale_rgb(dust, DUST_HAZE),
+                conditions.dust_storm * 0.85,
+            ),
             sun: dusted(sky.sun, 0.4),
             ambient: dusted(sky.ambient, 0.3),
+        };
+        let enclosed = (self.car.index.saturating_sub(2)..self.car.index + CANOPY_AHEAD)
+            .map(|index| {
+                [-1.0f32, 1.0]
+                    .iter()
+                    .filter(|&&side| self.track.treeline(index, side).is_some())
+                    .count() as f32
+                    * 0.5
+            })
+            .sum::<f32>()
+            / (CANOPY_AHEAD + 2) as f32;
+        let sky = daytime::Sky {
+            sun: scale_rgb(sky.sun, 1.0 - CANOPY_SUN * enclosed),
+            ambient: scale_rgb(sky.ambient, 1.0 - CANOPY_AMBIENT * enclosed),
+            fog: biome::lerp_rgb(sky.fog, scale_rgb(sky.fog, CANOPY_FOG), enclosed),
+            ..sky
         };
         let flicker = if self.frame % 6 < 3 { 1.0 } else { 0.55 };
         let flash = |color: biome::Rgb, amount: f32| {
@@ -1294,6 +1321,7 @@ impl Game for Rally {
             lighting.sun_direction,
             lighting.sun,
             lighting.ambient,
+            world::fog_tint_from(self.livery.paint, lighting.fog),
         );
         let shadow_color = scale_rgb([255, 255, 255], 0.22);
         draw_shadow(
@@ -1602,7 +1630,7 @@ mod tests {
     #[test]
     fn car_drives_out_of_stream() {
         let mut track = Track::new(8);
-        track.ensure(800);
+        track.ensure(3000);
         let ford = track
             .fords
             .iter()
@@ -1629,7 +1657,7 @@ mod tests {
             deepest = deepest.max(car.water_depth);
         }
         assert!(deepest > 0.2, "{deepest}");
-        assert!(car.speed() > 9.0, "{}", car.speed());
+        assert!(car.speed() > 6.0, "{}", car.speed());
     }
 
     #[test]

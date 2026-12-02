@@ -16,7 +16,8 @@ const ROCKS_HILLINESS: f32 = 1.0;
 const ANIMAL_CHANCE: f32 = 0.0007;
 const QUIET_LANE_CHANCE: f32 = 0.002;
 const QUIET_CURVATURE: f32 = 1.0 / 200.0;
-const SPACING: usize = 3;
+const SPACING: usize = 10;
+const HILL_REPEAT: usize = 30;
 const AHEAD: usize = ROCKS_LEAD + HILL_SPAN + 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,7 +92,7 @@ fn entering_narrows(track: &Track, ahead: usize) -> bool {
 }
 
 fn narrows(track: &Track, ahead: usize) -> Option<RoadSign> {
-    if !entering_narrows(track, ahead) {
+    if !entering_narrows(track, ahead) || rocky_entry(track, ahead) {
         return None;
     }
     let character = track.character(ahead);
@@ -154,6 +155,11 @@ fn gradient(track: &Track, index: usize) -> f32 {
 
 fn hill(track: &Track, ahead: usize) -> Option<RoadSign> {
     let (now, before) = (gradient(track, ahead), gradient(track, ahead - 1));
+    let recent = (ahead.saturating_sub(HILL_REPEAT)..ahead)
+        .any(|earlier| gradient(track, earlier).abs() >= STEEP);
+    if recent {
+        return None;
+    }
     if now >= STEEP && before < STEEP {
         Some(RoadSign::plain(SignKind::HillUp))
     } else if now <= -STEEP && before > -STEEP {
@@ -174,15 +180,25 @@ fn slippery(track: &Track, ahead: usize) -> Option<RoadSign> {
     (icy || into_snow).then_some(RoadSign::plain(SignKind::Slippery))
 }
 
-fn rocks(track: &Track, index: usize) -> Option<RoadSign> {
-    let ahead = index + ROCKS_LEAD;
+fn rocky_entry(track: &Track, ahead: usize) -> bool {
     let hilliness = track
         .biomes
         .scalar(Track::distance(ahead), |biome| biome.hilliness);
-    if hilliness < ROCKS_HILLINESS
-        || !entering_narrows(track, ahead)
-        || hash_float(track.seed ^ 0x40c5, ahead as u64, 0) > ROCKS_CHANCE
-    {
+    let bare = matches!(
+        track.ground_at(ahead),
+        Ground::Earth | Ground::Snow | Ground::Grass
+    );
+    let character = track.character(ahead);
+    hilliness >= ROCKS_HILLINESS
+        && bare
+        && character.cutting + character.gorge + character.ledge.abs() > NARROW_ENTRY
+        && entering_narrows(track, ahead)
+        && hash_float(track.seed ^ 0x40c5, ahead as u64, 0) <= ROCKS_CHANCE
+}
+
+fn rocks(track: &Track, index: usize) -> Option<RoadSign> {
+    let ahead = index + ROCKS_LEAD;
+    if !rocky_entry(track, ahead) {
         return None;
     }
     Some(RoadSign {

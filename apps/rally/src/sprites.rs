@@ -1,5 +1,5 @@
 use psxel_prim::Texture;
-use psxel_vram::{bgr555, Clut, TexPage, TextureDepth, Vram};
+use psxel_vram::{bgr555, Clut, TexPage, TextureDepth, Vram, MASK_BIT};
 
 use crate::biome::Rgb;
 use crate::textures::{Image, FOG_BANDS};
@@ -354,6 +354,14 @@ impl SpriteSheet {
 }
 
 pub fn write_faded(vram: &mut Vram, clut: Clut, palette: &[Rgb], indices: &[u8]) {
+    write_banded(vram, clut, palette, indices, 0);
+}
+
+pub fn write_faded_translucent(vram: &mut Vram, clut: Clut, palette: &[Rgb], indices: &[u8]) {
+    write_banded(vram, clut, palette, indices, MASK_BIT);
+}
+
+fn write_banded(vram: &mut Vram, clut: Clut, palette: &[Rgb], indices: &[u8], flags: u16) {
     let mut sum = [0.0f32; 3];
     for &index in indices {
         let rgb = palette.get(index as usize).copied().unwrap_or_default();
@@ -367,7 +375,7 @@ pub fn write_faded(vram: &mut Vram, clut: Clut, palette: &[Rgb], indices: &[u8])
                 .map(|rgb| {
                     opaque([0, 1, 2].map(|c| {
                         (rgb[c] as f32 + (average[c] - rgb[c] as f32) * amount).round() as u8
-                    }))
+                    })) | flags
                 })
                 .collect();
         vram.write_clut(Clut::new(clut.x, clut.y + band as u16), &colors);

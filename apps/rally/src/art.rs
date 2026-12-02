@@ -2,7 +2,7 @@ use psxel_vram::{TextureWindow, Vram};
 
 use crate::blend::{Blends, Sources};
 use crate::signs::SignKind;
-use crate::sprites::{write_faded, SpriteSheet};
+use crate::sprites::{write_faded_translucent, SpriteSheet};
 use crate::textures::Image;
 
 macro_rules! sprite {
@@ -66,6 +66,7 @@ pub struct Art {
     pub signs: Vec<Image>,
     pub vines: Vec<Image>,
     pub kapok: Vec<Image>,
+    pub rainforest: Vec<Image>,
     pub treeline: Vec<Image>,
     pub grass: Image,
     pub wheat: Image,
@@ -88,7 +89,9 @@ pub struct Art {
     pub ice: Image,
     pub rock_texture: Image,
     pub jungle_floor: Image,
-    pub rockface: Image,
+    pub rockface: Vec<Image>,
+    pub bark: Vec<Image>,
+    pub foliage: Image,
     pub temple_stone: Image,
     pub canopy: Image,
     pub horizon_forest: Image,
@@ -160,13 +163,15 @@ impl Art {
             WATER_SIZE,
             &indices,
         );
-        write_faded(vram, water.texture.clut, &palette, &indices);
+        write_faded_translucent(vram, water.texture.clut, &palette, &indices);
         let road_snow_single = sheet.add_faded(vram, sprite!("road_snow_single"));
         let barrier = sheet.add_faded(vram, sprite!("barrier"));
         let ice = sheet.add(vram, sprite!("ice"), false);
         let rock_texture = sheet.add_faded(vram, sprite!("rock_texture"));
         let jungle_floor = sheet.add_faded(vram, sprite!("jungle_floor_0"));
-        let rockface = sheet.add_faded(vram, sprite!("rockface_0"));
+        let rockface = faded_family!(sheet, vram, "rockface_0", "jungle_rock_0", "jungle_rock_1");
+        let bark = faded_family!(sheet, vram, "bark_0", "bark_1");
+        let foliage = sheet.add_faded(vram, sprite!("foliage"));
         let temple_stone = sheet.add_faded(vram, sprite!("temple_stone_0"));
         let canopy = sheet.add_faded(vram, sprite!("canopy"));
         let cliff_desert = vec![
@@ -243,6 +248,21 @@ impl Art {
         );
         let vines = family!(sheet, vram, true, "vine_0", "vine_1", "vine_2", "vine_3");
         let kapok = family!(sheet, vram, true, "kapok_0", "kapok_1");
+        let rainforest = family!(
+            sheet,
+            vram,
+            true,
+            "rainforest_0",
+            "rainforest_1",
+            "rainforest_2",
+            "rainforest_3",
+            "rainforest_4",
+            "rainforest_5",
+            "rainforest_6",
+            "rainforest_7",
+            "rainforest_8",
+            "rainforest_9"
+        );
         let treeline = vec![
             sheet.add_faded(vram, sprite!("treeline_0")),
             sheet.add_faded(vram, sprite!("treeline_1")),
@@ -299,6 +319,7 @@ impl Art {
             signs,
             vines,
             kapok,
+            rainforest,
             treeline,
             grass,
             wheat,
@@ -322,6 +343,8 @@ impl Art {
             rock_texture,
             jungle_floor,
             rockface,
+            bark,
+            foliage,
             temple_stone,
             canopy,
             horizon_forest,
@@ -365,7 +388,9 @@ impl Art {
             Ground::Earth => {
                 tiled(&self.cliff_desert[(variant % self.cliff_desert.len() as u64) as usize])
             }
-            Ground::Jungle => tiled(&self.rockface),
+            Ground::Jungle => {
+                tiled(&self.rockface[(variant % self.rockface.len() as u64) as usize])
+            }
             _ => tiled(&self.rock_texture),
         }
     }

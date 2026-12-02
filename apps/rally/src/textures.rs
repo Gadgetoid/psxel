@@ -490,12 +490,12 @@ impl Atlas {
         spectator.blit(vram, 0, 64);
 
         let mut chevron = Canvas::new(32, 32);
-        chevron.rect(2, 4, 28, 20, 2);
+        chevron.rect(2, 4, 28, 20, 3);
         for y in 4..24i32 {
             for x in 2..30 {
-                let stripe = ((x - 2) - (y - 14).abs() / 2).rem_euclid(9) < 4;
-                if stripe {
-                    chevron.set(x, y, 3);
+                let point = (x - 6) - (y - 14).abs() * 2 / 3;
+                if point.rem_euclid(11) < 5 && point >= 0 {
+                    chevron.set(x, y, 2);
                 }
             }
         }
@@ -594,8 +594,8 @@ impl Atlas {
         });
         vram.write_clut(clut(Slot::Chevron), &{
             let mut colors = [0u16; 16];
-            colors[2] = color([230, 230, 230]);
-            colors[3] = color([210, 30, 20]);
+            colors[2] = color([235, 235, 232]);
+            colors[3] = color([18, 18, 20]);
             colors[4] = color([90, 90, 90]);
             colors
         });

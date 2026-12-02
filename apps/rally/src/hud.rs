@@ -282,7 +282,8 @@ impl Hud<'_> {
             | NoteKind::Gap
             | NoteKind::Yumps(_)
             | NoteKind::Ford
-            | NoteKind::Ice => (8, false),
+            | NoteKind::Ice
+            | NoteKind::Humpback => (8, false),
         };
         let color = if note.caution() {
             RED

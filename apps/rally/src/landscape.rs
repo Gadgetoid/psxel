@@ -5,13 +5,14 @@ use psxel_math::{Mat3Fx12, Vec3i16};
 use psxel_vram::Vram;
 
 use crate::art::{tiled, Art};
-use crate::biome::{lerp_rgb, Prop, Rgb, BIOMES};
+use crate::biome::{lerp_rgb, scale_rgb, Prop, Rgb, BIOMES};
 use crate::blend::{Choice, Kind};
 use crate::render::{fog_amount, units, world_to_psx, Camera, Point, Renderer, Surface};
 use crate::rng::{hash, hash_float, Rng};
 use crate::sprites::band_image;
 use crate::textures::{fog_band, Atlas, Image};
-use crate::track::Track;
+use crate::track::{Track, WaterPoint};
+use crate::water::{Corner, Waters, WATER_LIFT};
 use crate::world::{fog_tint_from, Lighting};
 
 type TextureKey = (u8, u8, u8, u8, u16);
@@ -23,19 +24,22 @@ const FAR_RADIUS: f32 = 256.0;
 const PROP_RADIUS: f32 = 210.0;
 const GROUND_BIAS: i32 = 200;
 const UNDER_ROAD: f32 = 0.15;
-const WATER_SHADE_DEPTH: f32 = 1.5;
-const WATER_TINT: [f32; 3] = [0.3, 0.42, 0.55];
 const SLOT_DEPTH: f32 = 0.3;
 const CACHE_LIMIT: usize = 120_000;
 const DETAIL: i32 = 4;
 const FINE: f32 = LATTICE / DETAIL as f32;
 const DETAIL_RADIUS: f32 = 72.0;
+const WATER_DETAIL_RADIUS: f32 = 160.0;
 const DETAIL_ERROR: f32 = 0.3;
 const DETAIL_REACH: f32 = 24.0;
 const STEEP: f32 = 0.75;
 const CLIFF_TEXELS: f32 = 8.0;
 const CLIFF_TILE: f32 = 64.0;
 const DETAIL_BUDGET: usize = 24;
+const FOREST_MIN: f32 = 0.02;
+const FOREST_HAZE: f32 = 0.55;
+const FOREST_TEXELS: f32 = 6.0;
+const JUNGLE_DENSITY: f32 = 2.2;
 
 #[derive(Clone, Copy)]
 struct Vertex {
@@ -43,6 +47,8 @@ struct Vertex {
     road_index: u32,
     road_distance: f32,
     slot: bool,
+    water: Option<WaterPoint>,
+    cover: f32,
 }
 
 #[derive(Default)]
@@ -108,11 +114,21 @@ impl Landscape {
         if let Some(road) = terrain.road.filter(|_| slot) {
             height = height.min(track.ground(road.index, road.t, 0.0) - SLOT_DEPTH);
         }
+        let cover = track.forest_cover(x, z, terrain.road);
+        let canopy = if cover > 0.0 {
+            track.canopy(x, z, cover)
+        } else {
+            0.0
+        };
+        height += canopy;
+        let cover = canopy;
         let vertex = Vertex {
+            cover,
             height,
             road_index,
             road_distance,
             slot,
+            water: track.water_surface(x, z, terrain.road),
         };
         let mut cache = self.cache.borrow_mut();
         if cache.len() > CACHE_LIMIT {
@@ -129,7 +145,10 @@ impl Landscape {
         }
         let (fx, fz) = self.focus.get();
         let centre = ((gx as f32 + 0.5) * LATTICE, (gz as f32 + 0.5) * LATTICE);
-        if (centre.0 - fx).hypot(centre.1 - fz) > DETAIL_RADIUS + LATTICE {
+        let distance = (centre.0 - fx).hypot(centre.1 - fz);
+        if distance > DETAIL_RADIUS + LATTICE
+            && (distance > WATER_DETAIL_RADIUS || !self.wet_cell(track, gx, gz, 1))
+        {
             return 1;
         }
         let at_portal = [(0, 0), (1, 0), (0, 1), (1, 1)]
@@ -146,12 +165,29 @@ impl Landscape {
         detail
     }
 
-    fn measure_detail(&self, track: &Track, gx: i32, gz: i32) -> i32 {
-        let near_road = [(0, 0), (1, 0), (0, 1), (1, 1)]
+    fn wet_cell(&self, track: &Track, gx: i32, gz: i32, step: i32) -> bool {
+        let size = LATTICE * step as f32;
+        [(0, 0), (step, 0), (0, step), (step, step)]
             .iter()
-            .any(|&(dx, dz)| self.coarse(track, gx + dx, gz + dz).road_distance < DETAIL_REACH);
+            .any(|&(dx, dz)| self.coarse(track, gx + dx, gz + dz).water.is_some())
+            || track.riverbed(
+                gx as f32 * LATTICE + size * 0.5,
+                gz as f32 * LATTICE + size * 0.5,
+            )
+    }
+
+    fn measure_detail(&self, track: &Track, gx: i32, gz: i32) -> i32 {
+        let corners =
+            [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(dx, dz)| self.coarse(track, gx + dx, gz + dz));
+        let near_road = corners
+            .iter()
+            .any(|vertex| vertex.road_distance < DETAIL_REACH);
+        let near_water = corners
+            .iter()
+            .any(|vertex| vertex.water.is_some() || vertex.cover > 0.0)
+            || track.riverbed((gx as f32 + 0.5) * LATTICE, (gz as f32 + 0.5) * LATTICE);
         let centre = ((gx as f32 + 0.5) * LATTICE, (gz as f32 + 0.5) * LATTICE);
-        if !near_road && !track.tunnel_hill(centre.0, centre.1) {
+        if !near_road && !near_water && !track.tunnel_hill(centre.0, centre.1) {
             return 1;
         }
         let fine = |i: i32, j: i32| self.vertex(track, gx * DETAIL + i, gz * DETAIL + j).height;
@@ -287,6 +323,7 @@ impl Landscape {
         track: &Track,
         camera: &Camera,
         lighting: Lighting,
+        waters: &Waters,
     ) {
         self.refresh(track);
         self.focus.set((camera.x, camera.z));
@@ -327,11 +364,11 @@ impl Landscape {
                     }
                     let (gx, gz) = (ix * step, iz * step);
                     let near_road = step > 1
-                        && [(0, 0), (step, 0), (0, step), (step, step)]
-                            .iter()
-                            .any(|&(dx, dz)| {
+                        && ([(0, 0), (step, 0), (0, step), (step, step)].iter().any(
+                            |&(dx, dz)| {
                                 self.coarse(track, gx + dx, gz + dz).road_distance < size + 8.0
-                            });
+                            },
+                        ) || self.wet_cell(track, gx, gz, step));
                     if near_road {
                         for (dx, dz) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
                             cells.push((gx + dx, gz + dz, 1, centre_distance));
@@ -344,7 +381,12 @@ impl Landscape {
         }
         let drawn: HashMap<(i32, i32), i32> = cells
             .iter()
-            .filter(|&&(_, _, step, centre_distance)| step == 1 && centre_distance < DETAIL_RADIUS)
+            .filter(|&&(gx, gz, step, centre_distance)| {
+                step == 1
+                    && (centre_distance < DETAIL_RADIUS
+                        || (centre_distance < WATER_DETAIL_RADIUS
+                            && self.wet_cell(track, gx, gz, 1)))
+            })
             .map(|&(gx, gz, _, _)| ((gx, gz), self.detail(track, gx, gz)))
             .collect();
         let drawn_detail = |gx: i32, gz: i32| drawn.get(&(gx, gz)).copied().unwrap_or(1);
@@ -376,6 +418,22 @@ impl Landscape {
                             self.stitched(track, gx, gz, cells_across, neighbours, i + di, j + dj)
                         })
                     };
+                    let fine = if cells_across == 1 {
+                        corners
+                    } else {
+                        let step = DETAIL / cells_across;
+                        [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(di, dj)| {
+                            self.vertex(
+                                track,
+                                gx * DETAIL + (i + di) * step,
+                                gz * DETAIL + (j + dj) * step,
+                            )
+                        })
+                    };
+                    let waters_at = fine.map(|vertex| vertex.water);
+                    let covers = fine.map(|vertex| vertex.cover);
+                    let forest = covers.iter().any(|&canopy| canopy > FOREST_MIN);
+                    let textured = textured || forest;
                     let buried = if cells_across == 1 {
                         corners.iter().any(|vertex| vertex.slot)
                     } else {
@@ -393,9 +451,23 @@ impl Landscape {
                         continue;
                     }
                     let (qx, qz) = (x0 + i as f32 * sub, z0 + j as f32 * sub);
+                    let wet_corners = [(0.0, 0.0), (sub, 0.0), (0.0, sub), (sub, sub)]
+                        .iter()
+                        .enumerate()
+                        .map(|(index, &(dx, dz))| Corner {
+                            x: qx + dx,
+                            z: qz + dz,
+                            ground: heights[index],
+                            water: waters_at[index],
+                        })
+                        .collect::<Vec<Corner>>();
                     let low = heights.iter().copied().fold(f32::MAX, f32::min);
                     let high = heights.iter().copied().fold(f32::MIN, f32::max);
-                    let steep = (high - low) / sub > STEEP;
+                    let wet = Waters::wet(&wet_corners);
+                    let bank = !wet
+                        && (high - low) / sub > STEEP
+                        && track.riverbed(qx + sub * 0.5, qz + sub * 0.5);
+                    let steep = !wet && !bank && !forest && (high - low) / sub > STEEP;
                     let image_of = |biome: &crate::biome::Biome| {
                         if steep {
                             (
@@ -414,7 +486,7 @@ impl Landscape {
                     let average_b = average_of(&image_b);
                     let target = lerp_rgb(average_a, average_b, t);
                     let kind = if steep { Kind::Cliff } else { Kind::Ground };
-                    let riverbed = !steep && track.riverbed(qx + sub * 0.5, qz + sub * 0.5);
+                    let riverbed = wet || bank;
                     let (image, windowed, average) = match art.blends.choose(kind, (a, b), t, key) {
                         Choice::First => (image_a, windowed_a, average_a),
                         Choice::Second => (image_b, windowed_b, average_b),
@@ -423,7 +495,17 @@ impl Landscape {
                             (mix, true, average_of(&mix))
                         }
                     };
-                    let (image, windowed, average) = if riverbed {
+                    let forest_wall = forest && (high - low) / sub > STEEP;
+                    let (image, windowed, average) = if forest_wall {
+                        let trees = art.treeline[(hash(track.seed ^ 0xf0eb, ix as u64, iz as u64)
+                            % art.treeline.len() as u64)
+                            as usize];
+                        let trees = tiled(&trees);
+                        (trees, true, average_of(&trees))
+                    } else if forest {
+                        let leaves = tiled(&art.foliage);
+                        (leaves, true, average_of(&leaves))
+                    } else if riverbed {
                         let bed = tiled(&art.riverbed);
                         (bed, true, average_of(&bed))
                     } else {
@@ -441,7 +523,12 @@ impl Landscape {
                         let direct = lighting.sun[c] as f32 / 255.0 * shade;
                         ((ambient + direct) * 128.0).clamp(0.0, 255.0) as u8
                     });
-                    let color = if textured {
+                    let color = if forest && textured {
+                        lit
+                    } else if forest {
+                        [0, 1, 2]
+                            .map(|c| ((average[c] as u32 * lit[c] as u32) / 128).min(255) as u8)
+                    } else if textured {
                         [0, 1, 2].map(|c| {
                             let pull = (target[c] as f32 + 4.0) / (average[c] as f32 + 4.0);
                             (lit[c] as f32 * pull.clamp(0.5, 2.0)).min(255.0) as u8
@@ -472,24 +559,48 @@ impl Landscape {
                     let u1 = (u_base + u_span * (i + 1) / across - 1) as u8;
                     let v0 = (v_base + v_span * (across - j - 1) / across) as u8;
                     let v1 = (v_base + v_span * (across - j) / across - 1) as u8;
-                    let side_on = (steep && windowed).then(|| {
+                    let side_on = if forest_wall {
                         let along_x = slope_x.abs() <= slope_z.abs();
                         let offsets = [(0.0, 0.0), (sub, 0.0), (0.0, sub), (sub, sub)];
-                        let raw = [0, 1, 2, 3].map(|index| {
+                        let us = [0, 1, 2, 3].map(|index| {
                             let (dx, dz) = offsets[index];
-                            let along = if along_x { qx + dx } else { qz + dz };
-                            (along * CLIFF_TEXELS, -heights[index] * CLIFF_TEXELS)
+                            (if along_x { qx + dx } else { qz + dz }) * FOREST_TEXELS
                         });
-                        let wrap = |values: [f32; 4]| {
-                            let lowest = values.iter().copied().fold(f32::MAX, f32::min);
-                            let base = (lowest / CLIFF_TILE).floor() * CLIFF_TILE;
-                            let span = values.iter().copied().fold(f32::MIN, f32::max) - base;
-                            let squeeze = (255.0 / span.max(1.0)).min(1.0);
-                            values.map(|value| ((value - base) * squeeze) as u8)
-                        };
-                        let us = wrap(raw.map(|(u, _)| u));
-                        let vs = wrap(raw.map(|(_, v)| v));
-                        [0, 1, 2, 3].map(|index| (us[index], vs[index]))
+                        let base = (us.iter().copied().fold(f32::MAX, f32::min) / CLIFF_TILE)
+                            .floor()
+                            * CLIFF_TILE;
+                        let vs = [0, 1, 2, 3].map(|index| -heights[index] * FOREST_TEXELS);
+                        let lowest = vs.iter().copied().fold(f32::MAX, f32::min);
+                        let v_base = (lowest / CLIFF_TILE).floor() * CLIFF_TILE;
+                        Some([0, 1, 2, 3].map(|index| {
+                            (
+                                (us[index] - base).clamp(0.0, 255.0) as u8,
+                                (vs[index] - v_base).clamp(0.0, 255.0) as u8,
+                            )
+                        }))
+                    } else {
+                        None
+                    };
+                    let side_on = side_on.or_else(|| {
+                        (steep && windowed).then(|| {
+                            let along_x = slope_x.abs() <= slope_z.abs();
+                            let offsets = [(0.0, 0.0), (sub, 0.0), (0.0, sub), (sub, sub)];
+                            let raw = [0, 1, 2, 3].map(|index| {
+                                let (dx, dz) = offsets[index];
+                                let along = if along_x { qx + dx } else { qz + dz };
+                                (along * CLIFF_TEXELS, -heights[index] * CLIFF_TEXELS)
+                            });
+                            let wrap = |values: [f32; 4]| {
+                                let lowest = values.iter().copied().fold(f32::MAX, f32::min);
+                                let base = (lowest / CLIFF_TILE).floor() * CLIFF_TILE;
+                                let span = values.iter().copied().fold(f32::MIN, f32::max) - base;
+                                let squeeze = (255.0 / span.max(1.0)).min(1.0);
+                                values.map(|value| ((value - base) * squeeze) as u8)
+                            };
+                            let us = wrap(raw.map(|(u, _)| u));
+                            let vs = wrap(raw.map(|(_, v)| v));
+                            [0, 1, 2, 3].map(|index| (us[index], vs[index]))
+                        })
                     });
                     let corner = |index: usize, dx: f32, dz: f32, u: u8, v: u8| {
                         let local = Vec3i16::new(
@@ -498,20 +609,11 @@ impl Landscape {
                             units(dz) as i16,
                         );
                         let uv = side_on.map_or((u, v), |uvs| uvs[index]);
-                        let color = if riverbed {
-                            track.water_at(qx + dx, qz + dz).map_or(color, |level| {
-                                let depth =
-                                    ((level - heights[index]) / WATER_SHADE_DEPTH).clamp(0.0, 1.0);
-                                let shaded =
-                                    [0, 1, 2].map(|c| (color[c] as f32 * WATER_TINT[c]) as u8);
-                                lerp_rgb(color, shaded, depth)
-                            })
-                        } else {
-                            color
-                        };
+                        let color = wet_corners[index].shade_bed(color);
                         Point::new(local, lighting.lit_by_beam(color, qx + dx, qz + dz), uv)
                     };
-                    let points = if heights[0] + heights[3] <= heights[1] + heights[2] {
+                    let falling = heights[0] + heights[3] <= heights[1] + heights[2];
+                    let points = if falling {
                         [
                             corner(2, 0.0, sub, u0, v0),
                             corner(3, sub, sub, u1, v0),
@@ -532,8 +634,12 @@ impl Landscape {
                         } else {
                             image
                         };
-                        Surface::textured(faded.texture)
-                            .tinted(fog_tint_from(average, lighting.fog))
+                        let fog = if forest {
+                            scale_rgb(lighting.fog, FOREST_HAZE)
+                        } else {
+                            lighting.fog
+                        };
+                        Surface::textured(faded.texture).tinted(fog_tint_from(average, fog))
                     } else {
                         Surface::gouraud()
                     };
@@ -546,7 +652,33 @@ impl Landscape {
                     } else {
                         0
                     };
+                    if !Waters::wet(&wet_corners) {
+                        renderer.polygon(&points, surface, GROUND_BIAS, subdivide);
+                        continue;
+                    }
+                    let depth = points
+                        .iter()
+                        .map(|point| renderer.depth_of(point.position) as u32)
+                        .sum::<u32>()
+                        / 4;
+                    renderer.force_otz = Some(depth);
                     renderer.polygon(&points, surface, GROUND_BIAS, subdivide);
+                    let triangles = if falling {
+                        [[2, 3, 0], [3, 0, 1]]
+                    } else {
+                        [[0, 2, 1], [2, 1, 3]]
+                    };
+                    for triangle in triangles {
+                        waters.triangle(
+                            renderer,
+                            triangle.map(|index| wet_corners[index]),
+                            (qx, low, qz),
+                            textured,
+                            GROUND_BIAS + WATER_LIFT,
+                            subdivide,
+                        );
+                    }
+                    renderer.force_otz = None;
                 }
             }
         }
@@ -609,7 +741,13 @@ impl Landscape {
                     &BIOMES[a]
                 };
                 let remote = (vertex.road_distance / 150.0).clamp(0.0, 0.6);
+                let jungle = if biome.ground == crate::art::Ground::Jungle {
+                    JUNGLE_DENSITY
+                } else {
+                    1.0
+                };
                 let density = biome.density
+                    * jungle
                     * 0.55
                     * (1.0 + character.forest * 2.2)
                     * (1.0 - character.open * 0.7)
@@ -681,6 +819,7 @@ pub fn prop_sprite(art: &Art, atlas: &Atlas, prop: Prop, key: u64) -> Option<(Im
         Prop::SnowFir => (pick(&art.snow_fir), 4.5, 9.0),
         Prop::Broadleaf => (pick(&art.broadleaf), 7.0, 14.0),
         Prop::Kapok => (pick(&art.kapok), 9.0, 18.0),
+        Prop::Rainforest => (pick(&art.rainforest), 8.0, 16.0),
         Prop::AutumnTree => (pick(&art.autumn), 7.0, 14.0),
         Prop::BareTree => (pick(&art.bare), 7.0, 14.0),
         Prop::Joshua => (pick(&art.joshua), 4.0, 8.0),

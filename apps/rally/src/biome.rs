@@ -10,6 +10,7 @@ pub enum Prop {
     SnowFir,
     Broadleaf,
     Kapok,
+    Rainforest,
     AutumnTree,
     BareTree,
     Joshua,
@@ -60,6 +61,7 @@ impl Prop {
             self,
             Self::Fir
                 | Self::Kapok
+                | Self::Rainforest
                 | Self::Pine
                 | Self::SnowFir
                 | Self::Broadleaf
@@ -305,8 +307,9 @@ pub const BIOMES: [Biome; 6] = [
         horizon: Horizon::Hills,
         dust: [110, 90, 65],
         props: &[
-            (Prop::Kapok, 4.0),
-            (Prop::Broadleaf, 1.0),
+            (Prop::Kapok, 2.0),
+            (Prop::Rainforest, 4.0),
+            (Prop::Broadleaf, 0.5),
             (Prop::Bush, 3.0),
             (Prop::Rock, 0.6),
             (Prop::Spectator, 0.3),
