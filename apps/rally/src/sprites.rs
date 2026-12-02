@@ -252,9 +252,34 @@ impl SpriteSheet {
         }
     }
 
-    pub fn reserve(&mut self, width: usize, height: usize, entries: usize) -> Image {
+    pub fn add_faded(&mut self, vram: &mut Vram, bytes: &[u8]) -> Image {
+        let sprite = decode(bytes);
+        let depth = if sprite.palette.len() <= 16 {
+            TextureDepth::Clut4
+        } else {
+            TextureDepth::Clut8
+        };
+        let (page, column, row) = self.place(depth, sprite.width, sprite.height, 64);
+        vram.write_texture(page, column, row, sprite.width, &sprite.indices);
+        let clut = self.banded_area.allocate(sprite.palette.len());
+        write_faded(vram, clut, &sprite.palette, &sprite.indices);
+        Image {
+            u: column as u8,
+            v: row as u8,
+            width: sprite.width as u8,
+            height: sprite.height as u8,
+            texture: Texture {
+                page,
+                clut,
+                raw: false,
+                window: None,
+            },
+        }
+    }
+
+    pub fn reserve_faded(&mut self, width: usize, height: usize, entries: usize) -> Image {
         let (page, column, row) = self.place(TextureDepth::Clut8, width, height, 64);
-        let clut = self.plain_area.allocate(entries);
+        let clut = self.banded_area.allocate(entries);
         Image {
             u: column as u8,
             v: row as u8,
@@ -325,6 +350,27 @@ impl SpriteSheet {
                 vram.write_clut(Clut::new(clut.x, clut.y + band as u16), &colors);
             }
         }
+    }
+}
+
+pub fn write_faded(vram: &mut Vram, clut: Clut, palette: &[Rgb], indices: &[u8]) {
+    let mut sum = [0.0f32; 3];
+    for &index in indices {
+        let rgb = palette.get(index as usize).copied().unwrap_or_default();
+        (0..3).for_each(|c| sum[c] += rgb[c] as f32);
+    }
+    let average = sum.map(|c| c / indices.len().max(1) as f32);
+    for (band, amount) in FOG_BANDS.iter().enumerate() {
+        let colors: Vec<u16> =
+            palette
+                .iter()
+                .map(|rgb| {
+                    opaque([0, 1, 2].map(|c| {
+                        (rgb[c] as f32 + (average[c] - rgb[c] as f32) * amount).round() as u8
+                    }))
+                })
+                .collect();
+        vram.write_clut(Clut::new(clut.x, clut.y + band as u16), &colors);
     }
 }
 

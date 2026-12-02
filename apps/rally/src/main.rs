@@ -44,6 +44,8 @@ const THUNDER_INTERVAL: f32 = 8.0;
 const THUNDER_SPREAD: f32 = 14.0;
 const THUNDER_DELAY: f32 = 2.4;
 const FLASH_DECAY: f32 = 2.5;
+const CANYON_FALL: f32 = 4.0;
+const RATTLE_SHAKE: f32 = 0.05;
 const FLASH_COLOR: [u8; 3] = [225, 230, 255];
 const SUSTAIN_SPEED: f32 = 26.0;
 const SUSTAIN_RISE: f32 = 4.0;
@@ -54,7 +56,7 @@ const TUNNEL_REVERB: f32 = 2.5;
 const STORM_DIMMING: f32 = 0.55;
 const STORM_FOG: f32 = 0.5;
 const RAIN_FOG: f32 = 0.15;
-const DUST_FOG: f32 = 0.25;
+const DUST_FOG: f32 = 0.55;
 const LOOK_DEAD_ZONE: f32 = 0.18;
 const LOOK_SPEED: f32 = 3.0;
 const LOOK_RETURN: f32 = 2.5;
@@ -321,6 +323,22 @@ impl Rally {
         } else {
             safe_speed
         };
+        let yumps_ahead = notes
+            .iter()
+            .any(|note| matches!(note.kind, track::NoteKind::Yumps(_)) && note.start < anchor + 10);
+        let safe_speed = if yumps_ahead {
+            safe_speed.min(track::YUMP_SPEED)
+        } else {
+            safe_speed
+        };
+        let gap_ahead = notes
+            .iter()
+            .any(|note| note.kind == track::NoteKind::Gap && note.start < anchor + 20);
+        let safe_speed = if gap_ahead {
+            safe_speed.max(track::GAP_SPEED)
+        } else {
+            safe_speed
+        };
         let throttle = ((safe_speed - speed) * 0.4).clamp(-1.0, 1.0);
         Controls {
             throttle,
@@ -387,6 +405,14 @@ impl Rally {
 
     fn race_update(&mut self) {
         let events = self.car.update(self.controls, &mut self.track);
+        let road_y = self.track.sample(self.car.index).y;
+        if self.track.near_gap(self.car.index, 3)
+            && (self.car.y < road_y - CANYON_FALL && !self.car.airborne
+                || self.car.y < road_y - CANYON_FALL * 6.0)
+        {
+            self.car.reset_to_track(&self.track);
+            self.camera_heading = self.car.heading;
+        }
         let distance = self.car.distance();
         let speed = self.car.speed();
 
@@ -427,8 +453,10 @@ impl Rally {
         }
         let dust = self.track.biomes.color(distance, |b| b.dust);
         let rough = self.car.ground != Ground::Road;
+        self.shake = self.shake.max(self.car.rattle * RATTLE_SHAKE);
         let kick = events.sliding * 0.35
             + if rough { speed.abs() * 0.05 } else { 0.0 }
+            + self.car.softness * speed.abs() * 0.04
             + if self.controls.throttle > 0.5 && speed < 10.0 {
                 0.6
             } else {
@@ -1161,11 +1189,8 @@ impl Game for Rally {
         } else {
             BIOMES[b].weather
         };
-        let previous_heading = self.camera.yaw;
         self.update_camera();
-        let turn = self.camera.yaw - previous_heading;
-        self.world
-            .update(DT, weather, turn.clamp(-0.1, 0.1), self.car.speed());
+        self.world.update(DT);
         let conditions = self.conditions(distance);
         let intensity = conditions.precipitation;
         self.update_storm(conditions.thunder);
@@ -1180,8 +1205,14 @@ impl Game for Rally {
         } else {
             weather
         };
-        self.world
-            .update_precipitation(DT, shown, intensity, conditions.storm, &self.camera);
+        self.world.update_precipitation(
+            DT,
+            shown,
+            intensity,
+            conditions.storm,
+            &self.camera,
+            self.track.biomes.color(distance, |b| b.dust),
+        );
         render::set_fog_scale(
             1.0 - STORM_FOG * conditions.storm
                 - RAIN_FOG * conditions.precipitation
@@ -1572,7 +1603,12 @@ mod tests {
     fn car_drives_out_of_stream() {
         let mut track = Track::new(8);
         track.ensure(800);
-        let ford = track.fords[0].clone();
+        let ford = track
+            .fords
+            .iter()
+            .find(|ford| ford.path.len() > ford.crossing + 6)
+            .unwrap()
+            .clone();
         let mut car = Car::new(&track);
         let point = ford.path[ford.crossing + 4];
         let next = ford.path[ford.crossing + 5];

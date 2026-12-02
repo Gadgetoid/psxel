@@ -50,6 +50,16 @@ const WHEEL_OFFSET_FORWARD: f32 = 1.2;
 const WHEEL_OFFSET_SIDE: f32 = 0.8;
 const MARK_SPEED: f32 = 2.0;
 const MARK_SLIDE: f32 = 3.0;
+const RATTLE_SPEED: f32 = 25.0;
+const POTHOLE_JOLT: f32 = 0.06;
+const POTHOLE_JOLT_MAX: f32 = 1.6;
+const POTHOLE_IMPACT: f32 = 0.08;
+const RATTLE_WAVE: f32 = 0.7;
+const RATTLE_HEAVE: f32 = 0.5;
+const RATTLE_GRIP: f32 = 0.12;
+const SOFT_GRIP: f32 = 0.22;
+const SOFT_DRAG: f32 = 1.5;
+const SOFT_DRAG_SPEED: f32 = 0.06;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Controls {
@@ -104,6 +114,9 @@ pub struct Car {
     drifting: bool,
     course: f32,
     pub wet: bool,
+    pub rattle: f32,
+    pub softness: f32,
+    rattle_phase: f32,
 }
 
 impl Car {
@@ -139,12 +152,20 @@ impl Car {
             drifting: false,
             course: 0.0,
             wet: false,
+            rattle: 0.0,
+            softness: 0.0,
+            rattle_phase: 0.0,
         }
     }
 
     pub fn reset_to_track(&mut self, track: &Track) {
         let road = track.terrain(self.x, self.z).road;
-        let index = road.map(|road| road.index).unwrap_or(self.index).max(6);
+        let index = if track.near_gap(self.index, 3) {
+            self.index
+        } else {
+            road.map(|road| road.index).unwrap_or(self.index)
+        };
+        let index = track.recovery_index(index.max(6));
         let sample = track.sample(index);
         self.x = sample.x;
         self.z = sample.z;
@@ -298,6 +319,10 @@ impl Car {
         let wet = self.water_depth > 0.05 || (puddle && !self.airborne);
         if wet && !self.wet {
             let speed = self.velocity.0.hypot(self.velocity.1);
+            if puddle {
+                self.heave_velocity -= (speed * POTHOLE_JOLT).min(POTHOLE_JOLT_MAX);
+                events.impact = events.impact.max(speed * POTHOLE_IMPACT);
+            }
             events.splash = speed
                 * if self.water_depth > 0.05 {
                     1.0 + self.water_depth * 2.0
@@ -321,14 +346,34 @@ impl Car {
             ),
             Ground::Rough => (off_road_grip, off_road_grip + 0.15),
         };
-        let (grip, turn_grip) = (grip * wet_grip, turn_grip * wet_grip);
+        let speed = self.velocity.0.hypot(self.velocity.1);
+        let surfaced = self.ground != Ground::Rough && !self.airborne;
+        self.rattle = if surfaced {
+            track.washboard(road_index) * (speed / RATTLE_SPEED).min(1.0)
+        } else {
+            0.0
+        };
+        self.softness = if surfaced {
+            track.softness(road_index)
+        } else {
+            0.0
+        };
+        self.rattle_phase = (self.rattle_phase + speed * DT / RATTLE_WAVE).fract();
+        self.heave_velocity +=
+            (self.rattle_phase * std::f32::consts::TAU).sin() * self.rattle * RATTLE_HEAVE;
+        let surface_grip = 1.0 - RATTLE_GRIP * self.rattle - SOFT_GRIP * self.softness;
+        let (grip, turn_grip) = (
+            grip * wet_grip * surface_grip,
+            turn_grip * wet_grip * surface_grip,
+        );
         let rolling_drag: f32 = match self.ground {
             Ground::Road => 0.4 + (1.0 - biome_grip) * 1.2,
             Ground::Shoulder => 1.2 + off_road_drag * 0.3,
             Ground::Rough => off_road_drag,
         } + self.water_depth.min(0.4)
             * (4.0 + (self.velocity.0.hypot(self.velocity.1) - 10.0).max(0.0) * 2.0)
-            + if puddle { 0.6 } else { 0.0 };
+            + if puddle { 0.6 } else { 0.0 }
+            + self.softness * (SOFT_DRAG + speed * SOFT_DRAG_SPEED);
         let traction = 0.35 + 0.65 * (grip / 0.8).min(1.0);
         let crawling = self.velocity.0.hypot(self.velocity.1) < CRAWL_SPEED;
         let rolling_drag = if crawling {
@@ -1727,14 +1772,11 @@ mod tests {
             let mut car = Car::new(&track);
             let mut furthest = 0.0f32;
             for tick in 0..600 {
-                let steer = if (210..260).contains(&tick) {
-                    -1.0
-                } else {
-                    0.0
-                };
+                let steering = (210..270).contains(&tick);
+                let steer = if steering { -1.0 } else { 0.0 };
                 car.update(
                     Controls {
-                        throttle: 1.0,
+                        throttle: if steering { 0.5 } else { 1.0 },
                         steer,
                         handbrake: false,
                     },
@@ -1763,8 +1805,12 @@ mod tests {
         car.y = sample.y;
         car.heading = sample.heading;
         car.index = start;
-        car.velocity = (sample.heading.sin() * 30.0, sample.heading.cos() * 30.0);
-        car.vertical_speed = (track.sample(start + 1).y - sample.y) / crate::track::SAMPLE * 30.0;
+        let bend = (start..start + 12)
+            .map(|index| track.sample(index).curvature.abs())
+            .fold(0.004, f32::max);
+        let speed = 30.0f32.min((20.0 / bend).sqrt() * 0.7);
+        car.velocity = (sample.heading.sin() * speed, sample.heading.cos() * speed);
+        car.vertical_speed = (track.sample(start + 1).y - sample.y) / crate::track::SAMPLE * speed;
         let (mut airborne, mut lift) = (0, 0.0f32);
         for _ in 0..400 {
             let target = track.sample(car.index + 5);
@@ -1797,6 +1843,72 @@ mod tests {
             }
         }
         (airborne, lift)
+    }
+
+    fn approach(track: &Track, start: usize, speed: f32) -> Car {
+        let mut car = Car::new(track);
+        let sample = track.sample(start);
+        car.x = sample.x;
+        car.z = sample.z;
+        car.y = sample.y;
+        car.heading = sample.heading;
+        car.index = start;
+        car.velocity = (sample.heading.sin() * speed, sample.heading.cos() * speed);
+        car
+    }
+
+    fn hold_speed(car: &Car, track: &Track, speed: f32) -> Controls {
+        let target = track.sample(car.index + 5);
+        let mut error = (target.x - car.x).atan2(target.z - car.z) - car.heading;
+        while error > std::f32::consts::PI {
+            error -= std::f32::consts::TAU;
+        }
+        while error < -std::f32::consts::PI {
+            error += std::f32::consts::TAU;
+        }
+        Controls {
+            throttle: ((speed - car.speed()) * 0.3).clamp(-1.0, 1.0),
+            steer: (error * 3.0).clamp(-1.0, 1.0),
+            handbrake: false,
+        }
+    }
+
+    #[test]
+    fn canyon_jumps_clear_at_speed_and_swallow_slow_cars() {
+        let mut checked = 0;
+        for seed in 0..30u64 {
+            let mut track = Track::new(seed);
+            track.ensure(2500);
+            let Some(lip) = (100..2300).find(|&index| track.sample(index + 1).gap) else {
+                continue;
+            };
+            let landing = (lip + 1..).find(|&index| !track.sample(index).gap).unwrap();
+            let mut car = approach(&track, lip - 14, crate::track::GAP_SPEED);
+            while car.index < landing + 4 {
+                car.update(
+                    hold_speed(&car, &track, crate::track::GAP_SPEED),
+                    &mut track,
+                );
+            }
+            let road = track.sample(car.index).y;
+            assert!(
+                car.y > road - 1.0,
+                "seed {seed} lip {lip}: {} {road}",
+                car.y
+            );
+
+            let mut car = approach(&track, lip - 2, 10.0);
+            let mut deepest = 0.0f32;
+            for _ in 0..120 {
+                car.update(hold_speed(&car, &track, 10.0), &mut track);
+                deepest = deepest.max(track.sample(car.index).y - car.y);
+            }
+            assert!(deepest > 4.0, "seed {seed} lip {lip}: {deepest}");
+            car.reset_to_track(&track);
+            assert!(car.index + 10 <= lip, "seed {seed}: reset to {}", car.index);
+            checked += 1;
+        }
+        assert!(checked > 5, "{checked}");
     }
 
     #[test]
@@ -1857,7 +1969,11 @@ mod tests {
             let mut car = Car::new(&track);
             let (mut air, mut total) = (0, 0);
             for _ in 0..3600 {
-                let target = track.sample(car.index + 4);
+                let bend = (car.index..car.index + 12)
+                    .map(|index| track.sample(index).curvature.abs())
+                    .fold(0.004, f32::max);
+                let look = if bend > 0.03 { 2 } else { 4 };
+                let target = track.sample(car.index + look);
                 let mut error = (target.x - car.x).atan2(target.z - car.z) - car.heading;
                 while error > std::f32::consts::PI {
                     error -= std::f32::consts::TAU;
@@ -1865,14 +1981,38 @@ mod tests {
                 while error < -std::f32::consts::PI {
                     error += std::f32::consts::TAU;
                 }
+                let flying = track.notes.iter().any(|note| {
+                    note.start <= car.index + 8
+                        && note.end + 12 >= car.index
+                        && matches!(
+                            note.kind,
+                            crate::track::NoteKind::Yumps(_)
+                                | crate::track::NoteKind::Jump
+                                | crate::track::NoteKind::Gap
+                        )
+                });
+                let target_speed = 30.0f32.min((20.0 / bend).sqrt() * 0.7);
+                let canyon = track.upcoming_notes(car.index, 3).any(|note| {
+                    note.start <= car.index + 20 && note.kind == crate::track::NoteKind::Gap
+                });
+                let target_speed = if canyon {
+                    crate::track::GAP_SPEED
+                } else if flying {
+                    target_speed.min(crate::track::YUMP_SPEED)
+                } else {
+                    target_speed
+                };
                 car.update(
                     Controls {
-                        throttle: if car.speed() < 30.0 { 1.0 } else { 0.0 },
+                        throttle: if car.speed() < target_speed { 1.0 } else { 0.0 },
                         steer: (error * 3.0).clamp(-1.0, 1.0),
                         handbrake: false,
                     },
                     &mut track,
                 );
+                if flying {
+                    continue;
+                }
                 total += 1;
                 if car.airborne {
                     air += 1;

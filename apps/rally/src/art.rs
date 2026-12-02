@@ -2,12 +2,18 @@ use psxel_vram::{TextureWindow, Vram};
 
 use crate::blend::{Blends, Sources};
 use crate::signs::SignKind;
-use crate::sprites::SpriteSheet;
+use crate::sprites::{write_faded, SpriteSheet};
 use crate::textures::Image;
 
 macro_rules! sprite {
     ($name:literal) => {
         include_bytes!(concat!("../../../assets/sprites/", $name, ".png")).as_slice()
+    };
+}
+
+macro_rules! faded_family {
+    ($sheet:expr, $vram:expr, $($name:literal),+) => {
+        vec![$($sheet.add_faded($vram, sprite!($name))),+]
     };
 }
 
@@ -76,7 +82,7 @@ pub struct Art {
     pub metal_red: Image,
     pub road_single: Image,
     pub verge_dirt: Image,
-    pub puddle_mud: Image,
+    pub water: Image,
     pub road_snow_single: Image,
     pub barrier: Image,
     pub ice: Image,
@@ -97,77 +103,79 @@ pub struct Art {
 impl Art {
     pub fn load(vram: &mut Vram) -> Self {
         let mut sheet = SpriteSheet::default();
-        let gravel = family!(
+        let gravel = faded_family!(
             sheet,
             vram,
-            false,
             "road_gravel_0",
             "road_gravel_1",
             "road_gravel_2",
             "road_gravel_3"
         );
-        let tarmac = family!(
+        let tarmac = faded_family!(
             sheet,
             vram,
-            false,
             "road_tarmac_0",
             "road_tarmac_1",
             "road_tarmac_2",
             "road_tarmac_3"
         );
-        let sand = family!(
+        let sand = faded_family!(
             sheet,
             vram,
-            false,
             "road_sand_0",
             "road_sand_1",
             "road_sand_2",
             "road_sand_3"
         );
-        let snow_road = family!(
+        let snow_road = faded_family!(
             sheet,
             vram,
-            false,
             "road_snow_0",
             "road_snow_1",
             "road_snow_2",
             "road_snow_3"
         );
-        let mud = family!(sheet, vram, false, "road_mud_0", "road_mud_1");
-        let grass = sheet.add(vram, sprite!("ground_grass"), false);
-        let wheat = sheet.add(vram, sprite!("ground_wheat"), false);
-        let leaves = sheet.add(vram, sprite!("ground_leaves"), false);
-        let snow_ground = sheet.add(vram, sprite!("ground_snow"), false);
-        let earth = sheet.add(vram, sprite!("ground_earth"), false);
-        let stone_wall = sheet.add(vram, sprite!("wall_stone"), false);
-        let tunnel_wall = sheet.add(vram, sprite!("wall_tunnel"), false);
-        let riverbed = sheet.add(vram, sprite!("ground_riverbed"), false);
-        let desert_wall = sheet.add(vram, sprite!("wall_desert"), false);
-        let concrete = sheet.add(vram, sprite!("wall_concrete"), false);
-        let concrete_panels = sheet.add(vram, sprite!("wall_panels"), false);
-        let metal_blue = sheet.add(vram, sprite!("metal_blue"), false);
-        let metal_red = sheet.add(vram, sprite!("metal_red"), false);
-        let road_single = sheet.add(vram, sprite!("road_single"), false);
-        let verge_dirt = sheet.add(vram, sprite!("verge_dirt"), false);
-        let puddle_mud = sheet.add(vram, sprite!("puddle_mud"), false);
-        let road_snow_single = sheet.add(vram, sprite!("road_snow_single"), false);
-        let barrier = sheet.add(vram, sprite!("barrier"), false);
-        let ice = sheet.add(vram, sprite!("ice"), false);
-        let rock_texture = sheet.add(vram, sprite!("rock_texture"), false);
-        let jungle_floor = sheet.add(vram, sprite!("jungle_floor_0"), false);
-        let rockface = sheet.add(vram, sprite!("rockface_0"), false);
-        let temple_stone = sheet.add(vram, sprite!("temple_stone_0"), false);
-        let canopy = sheet.add(vram, sprite!("canopy"), false);
-        let cliff_desert = family!(
-            sheet,
-            vram,
-            false,
-            "cliff_desert_0",
-            "cliff_desert_1",
-            "cliff_desert_2",
-            "cliff_desert_3",
-            "cliff_desert_plain"
+        let mud = faded_family!(sheet, vram, "road_mud_0", "road_mud_1");
+        let grass = sheet.add_faded(vram, sprite!("ground_grass"));
+        let wheat = sheet.add_faded(vram, sprite!("ground_wheat"));
+        let leaves = sheet.add_faded(vram, sprite!("ground_leaves"));
+        let snow_ground = sheet.add_faded(vram, sprite!("ground_snow"));
+        let earth = sheet.add_faded(vram, sprite!("ground_earth"));
+        let stone_wall = sheet.add_faded(vram, sprite!("wall_stone"));
+        let tunnel_wall = sheet.add_faded(vram, sprite!("wall_tunnel"));
+        let riverbed = sheet.add_faded(vram, sprite!("ground_riverbed"));
+        let desert_wall = sheet.add_faded(vram, sprite!("wall_desert"));
+        let concrete = sheet.add_faded(vram, sprite!("wall_concrete"));
+        let concrete_panels = sheet.add_faded(vram, sprite!("wall_panels"));
+        let metal_blue = sheet.add_faded(vram, sprite!("metal_blue"));
+        let metal_red = sheet.add_faded(vram, sprite!("metal_red"));
+        let road_single = sheet.add_faded(vram, sprite!("road_single"));
+        let verge_dirt = sheet.add_faded(vram, sprite!("verge_dirt"));
+        let water = sheet.reserve_faded(WATER_SIZE, WATER_SIZE, WATER_SHADES);
+        let (indices, palette) = water_texture();
+        vram.write_texture(
+            water.texture.page,
+            water.u as usize,
+            water.v as usize,
+            WATER_SIZE,
+            &indices,
         );
+        write_faded(vram, water.texture.clut, &palette, &indices);
+        let road_snow_single = sheet.add_faded(vram, sprite!("road_snow_single"));
+        let barrier = sheet.add_faded(vram, sprite!("barrier"));
+        let ice = sheet.add(vram, sprite!("ice"), false);
+        let rock_texture = sheet.add_faded(vram, sprite!("rock_texture"));
+        let jungle_floor = sheet.add_faded(vram, sprite!("jungle_floor_0"));
+        let rockface = sheet.add_faded(vram, sprite!("rockface_0"));
+        let temple_stone = sheet.add_faded(vram, sprite!("temple_stone_0"));
+        let canopy = sheet.add_faded(vram, sprite!("canopy"));
+        let cliff_desert = vec![
+            sheet.add_faded(vram, sprite!("cliff_desert_0")),
+            sheet.add_faded(vram, sprite!("cliff_desert_1")),
+            sheet.add_faded(vram, sprite!("cliff_desert_2")),
+            sheet.add_faded(vram, sprite!("cliff_desert_3")),
+            sheet.add_faded(vram, sprite!("cliff_desert_plain")),
+        ];
         let fir = family!(sheet, vram, true, "fir_0", "fir_1", "fir_2", "fir_3");
         let pine = family!(sheet, vram, true, "pine_0", "pine_1", "pine_2", "pine_3");
         let snow_fir = family!(
@@ -235,7 +243,10 @@ impl Art {
         );
         let vines = family!(sheet, vram, true, "vine_0", "vine_1", "vine_2", "vine_3");
         let kapok = family!(sheet, vram, true, "kapok_0", "kapok_1");
-        let treeline = family!(sheet, vram, false, "treeline_0", "treeline_1");
+        let treeline = vec![
+            sheet.add_faded(vram, sprite!("treeline_0")),
+            sheet.add_faded(vram, sprite!("treeline_1")),
+        ];
         let blends = Blends::new(
             &mut sheet,
             Sources {
@@ -304,7 +315,7 @@ impl Art {
             metal_red,
             road_single,
             verge_dirt,
-            puddle_mud,
+            water,
             road_snow_single,
             barrier,
             ice,
@@ -387,6 +398,48 @@ impl Art {
             Ground::Jungle => Some(&self.jungle_floor),
         }
     }
+}
+
+const WATER_SIZE: usize = 64;
+const WATER_SHADES: usize = 16;
+const WATER_DARK: [f32; 3] = [95.0, 108.0, 118.0];
+const WATER_LIGHT: [f32; 3] = [225.0, 232.0, 238.0];
+
+fn water_texture() -> (Vec<u8>, Vec<crate::biome::Rgb>) {
+    let tau = std::f32::consts::TAU;
+    let size = WATER_SIZE as f32;
+    let waves = [
+        (2.0, 1.0, 0.7),
+        (5.0, 2.0, 2.9),
+        (9.0, 1.0, 4.1),
+        (13.0, 3.0, 1.3),
+    ];
+    let mut indices = Vec::with_capacity(WATER_SIZE * WATER_SIZE);
+    for y in 0..WATER_SIZE {
+        for x in 0..WATER_SIZE {
+            let (u, v) = (x as f32 / size * tau, y as f32 / size * tau);
+            let swirl = (v + 0.6 * (u * 2.0).sin()).sin() * 0.35;
+            let streaks = waves
+                .iter()
+                .map(|&(across, along, phase)| {
+                    (u * across + (v * along + phase + swirl).sin()).sin()
+                })
+                .sum::<f32>()
+                / waves.len() as f32;
+            let glint = ((u * 7.0 + v * 3.0).sin() * (v * 5.0 - u * 2.0).sin())
+                .max(0.0)
+                .powi(4);
+            let value = (0.45 + 0.4 * streaks + 0.5 * glint).clamp(0.0, 0.999);
+            indices.push((value * WATER_SHADES as f32) as u8);
+        }
+    }
+    let palette = (0..WATER_SHADES)
+        .map(|shade| {
+            let t = shade as f32 / (WATER_SHADES - 1) as f32;
+            [0, 1, 2].map(|c| (WATER_DARK[c] + (WATER_LIGHT[c] - WATER_DARK[c]) * t) as u8)
+        })
+        .collect();
+    (indices, palette)
 }
 
 pub fn tiled(image: &Image) -> Image {

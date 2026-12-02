@@ -83,7 +83,7 @@ fn tunnel(track: &Track, ahead: usize) -> Option<RoadSign> {
 
 fn narrowing(track: &Track, index: usize) -> f32 {
     let character = track.character(index);
-    character.cutting + character.ledge.abs()
+    character.cutting + character.ledge.abs() + character.gorge
 }
 
 fn entering_narrows(track: &Track, ahead: usize) -> bool {

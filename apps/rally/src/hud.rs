@@ -273,8 +273,16 @@ impl Hud<'_> {
                 direction,
                 severity,
             } => (severity as usize, direction.sign() < 0.0),
-            NoteKind::Crest | NoteKind::Bridge | NoteKind::Tunnel => (7, false),
-            NoteKind::Jump | NoteKind::Ford | NoteKind::Ice => (8, false),
+            NoteKind::Crest
+            | NoteKind::Bridge
+            | NoteKind::Tunnel
+            | NoteKind::Dam
+            | NoteKind::Arch => (7, false),
+            NoteKind::Jump
+            | NoteKind::Gap
+            | NoteKind::Yumps(_)
+            | NoteKind::Ford
+            | NoteKind::Ice => (8, false),
         };
         let color = if note.caution() {
             RED

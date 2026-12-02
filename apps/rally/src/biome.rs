@@ -36,6 +36,16 @@ pub fn ground_traits(ground: Ground) -> (f32, f32) {
     }
 }
 
+pub fn road_traits(road: Road) -> (f32, f32, f32) {
+    match road {
+        Road::Gravel => (1.0, 1.0, 0.0),
+        Road::Tarmac => (0.0, 0.0, 0.0),
+        Road::Sand => (0.7, 1.2, 1.0),
+        Road::Snow => (0.5, 0.3, 0.6),
+        Road::Mud => (1.2, 0.4, 1.0),
+    }
+}
+
 impl Prop {
     pub fn max_slope(self) -> f32 {
         match self {

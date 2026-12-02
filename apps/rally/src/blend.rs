@@ -1,9 +1,10 @@
-use psxel_vram::{bgr555, Vram};
+use psxel_vram::Vram;
 
 use crate::art::{Ground, Road};
+use crate::biome::Rgb;
 use crate::biome::BIOMES;
 use crate::rng::hash_float;
-use crate::sprites::{decode, Decoded, SpriteSheet};
+use crate::sprites::{decode, write_faded, Decoded, SpriteSheet};
 use crate::textures::Image;
 
 pub const STAGES: usize = 3;
@@ -57,7 +58,8 @@ pub struct Blends {
 
 impl Blends {
     pub fn new(sheet: &mut SpriteSheet, sources: Sources) -> Self {
-        let slots = KINDS.map(|_| [(); STAGES].map(|_| sheet.reserve(SIZE, SIZE, PALETTE * 2)));
+        let slots =
+            KINDS.map(|_| [(); STAGES].map(|_| sheet.reserve_faded(SIZE, SIZE, PALETTE * 2)));
         let masks = [0x6a0d, 0x40ad, 0xc11f].map(mask);
         Self {
             grounds: sources
@@ -101,18 +103,11 @@ impl Blends {
                 continue;
             }
             let (from, to) = (self.decoded(from), self.decoded(to));
-            let colors: Vec<u16> = [from, to]
+            let palette: Vec<Rgb> = [from, to]
                 .iter()
                 .flat_map(|texture| {
-                    (0..PALETTE).map(|index| {
-                        let rgb = texture.palette.get(index).copied().unwrap_or([0, 0, 0]);
-                        let value = bgr555(rgb[0], rgb[1], rgb[2]);
-                        if value == 0 {
-                            0x8000
-                        } else {
-                            value
-                        }
-                    })
+                    (0..PALETTE)
+                        .map(|index| texture.palette.get(index).copied().unwrap_or([0, 0, 0]))
                 })
                 .collect();
             for (stage, image) in self.slots[slot].iter().enumerate() {
@@ -135,7 +130,7 @@ impl Blends {
                     SIZE,
                     &indices,
                 );
-                vram.write_clut(image.texture.clut, &colors);
+                write_faded(vram, image.texture.clut, &palette, &indices);
             }
         }
     }

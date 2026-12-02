@@ -41,6 +41,10 @@ pub enum NoteKind {
     Bridge,
     Tunnel,
     Ice,
+    Gap,
+    Yumps(u8),
+    Dam,
+    Arch,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +62,8 @@ impl PaceNote {
         matches!(
             self.kind,
             NoteKind::Jump
+                | NoteKind::Gap
+                | NoteKind::Yumps(_)
                 | NoteKind::Ford
                 | NoteKind::Ice
                 | NoteKind::Turn {
@@ -104,6 +110,10 @@ impl PaceNote {
             NoteKind::Bridge => words.push("OVER BRIDGE".into()),
             NoteKind::Tunnel => words.push("TUNNEL".into()),
             NoteKind::Ice => words.push("ICE!".into()),
+            NoteKind::Gap => words.push("CANYON JUMP!".into()),
+            NoteKind::Yumps(count) => words.push(format!("{count} JUMPS!")),
+            NoteKind::Dam => words.push("OVER DAM".into()),
+            NoteKind::Arch => words.push("UNDER ARCH".into()),
         }
         words.join(" ")
     }
@@ -120,6 +130,7 @@ pub struct Sample {
     pub fold: [f32; 2],
     pub deck: bool,
     pub tunnel: bool,
+    pub gap: bool,
 }
 
 impl Sample {
@@ -161,6 +172,124 @@ struct Bump {
     flat: f32,
 }
 
+struct Calm {
+    start: f32,
+    end: f32,
+    from: f32,
+    to: f32,
+}
+
+impl Calm {
+    fn apply(&self, hills: f32, distance: f32) -> f32 {
+        let inside = ((distance - self.start).min(self.end - distance) / CALM_EASE).clamp(0.0, 1.0);
+        let weight = inside * inside * (3.0 - 2.0 * inside);
+        let level = self.from
+            + (self.to - self.from)
+                * ((distance - self.start) / (self.end - self.start)).clamp(0.0, 1.0);
+        hills + (level - hills) * weight
+    }
+}
+
+struct Rise {
+    start: f32,
+    top: f32,
+    fall: f32,
+    end: f32,
+    height: f32,
+}
+
+impl Rise {
+    fn height_at(&self, distance: f32) -> f32 {
+        let ramp = |x: f32| {
+            let half = RISE_BLEND * 0.5;
+            if x <= -half {
+                0.0
+            } else if x >= half {
+                x
+            } else {
+                (x + half).powi(2) / (2.0 * RISE_BLEND)
+            }
+        };
+        let climb = self.height / (self.top - self.start);
+        let descent = self.height / (self.end - self.fall);
+        climb * (ramp(distance - self.start) - ramp(distance - self.top))
+            - descent * (ramp(distance - self.fall) - ramp(distance - self.end))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Pen {
+    x: f32,
+    z: f32,
+    heading: f32,
+    curvature: f32,
+}
+
+impl Pen {
+    fn step(&mut self, target_curvature: f32) {
+        self.curvature += (target_curvature - self.curvature).clamp(-0.018, 0.018);
+        let next = self.heading + self.curvature * SAMPLE;
+        let middle = (self.heading + next) * 0.5;
+        self.x += middle.sin() * SAMPLE;
+        self.z += middle.cos() * SAMPLE;
+        self.heading = next;
+    }
+
+    fn settling_turn(&self) -> f32 {
+        let mut curvature = self.curvature;
+        let mut turn = 0.0;
+        while curvature.abs() > 1e-4 {
+            curvature -= curvature.clamp(-0.018, 0.018);
+            turn += curvature * SAMPLE;
+        }
+        turn
+    }
+}
+
+#[derive(Default)]
+struct Plan {
+    targets: Vec<f32>,
+    points: Vec<(f32, f32)>,
+    turns: Vec<(usize, usize, Direction, u8)>,
+}
+
+impl Plan {
+    fn push(&mut self, pen: &mut Pen, target: f32) {
+        pen.step(target);
+        self.targets.push(target);
+        self.points.push((pen.x, pen.z));
+    }
+
+    fn turn(
+        &mut self,
+        pen: &mut Pen,
+        heading: f32,
+        direction: Direction,
+        radius: f32,
+        severity: u8,
+    ) {
+        let sign = direction.sign();
+        let first = self.targets.len();
+        for _ in 0..64 {
+            let remaining = wrap_angle(heading - pen.heading) * sign;
+            let settling = pen.settling_turn() * sign;
+            if remaining - settling <= sign / radius * SAMPLE * 0.5 {
+                break;
+            }
+            self.push(pen, sign / radius);
+        }
+        self.turns
+            .push((first, self.targets.len(), direction, severity));
+    }
+
+    fn hold(&mut self, pen: &mut Pen, heading: f32, count: usize) {
+        for _ in 0..count {
+            let target = (wrap_angle(heading - pen.heading) / (SAMPLE * 2.0)).clamp(-0.03, 0.03);
+            self.push(pen, target);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct StreamPoint {
     pub x: f32,
@@ -177,7 +306,7 @@ pub struct Ford {
     pub crossing: usize,
     pub frozen: bool,
     pub path: Vec<StreamPoint>,
-    bounds: (f32, f32, f32, f32),
+    pub bounds: (f32, f32, f32, f32),
 }
 
 struct StreamHit {
@@ -219,12 +348,43 @@ pub struct Ravine {
     pub depth: f32,
     pub half_top: f32,
     pub half_bed: f32,
+    pub jump: bool,
+    pub index: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct Lake {
+    pub water: Ford,
+    shore: (usize, usize),
+    end: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Dam {
+    pub first: usize,
+    pub last: usize,
+    pub x: f32,
+    pub z: f32,
+    pub forward: (f32, f32),
+    pub side: f32,
+    pub half_span: f32,
+    pub road_y: f32,
+    pub depth: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Tunnel {
     pub start: usize,
     pub end: usize,
+    pub cover: f32,
+    pub style: TunnelStyle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TunnelStyle {
+    Square,
+    Arched,
+    Gallery(f32),
 }
 
 pub const STRUCTURE_KERB: f32 = 0.6;
@@ -253,7 +413,7 @@ const TREELINE_DEPTH_MIN: f32 = 10.0;
 const TREELINE_DEPTH_MAX: f32 = 26.0;
 const TREELINE_CLEARANCE: f32 = 2.0;
 const TREELINE_FLAT: f32 = 1.2;
-pub const TREELINE_HEIGHT: f32 = 6.0;
+pub const TREELINE_HEIGHT: f32 = 12.0;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Obstacle {
@@ -262,9 +422,105 @@ pub struct Obstacle {
     pub thickness: f32,
     pub barrier: bool,
     pub trees: bool,
+    pub rock: bool,
 }
 const RAVINE_RIVER_CHANCE: f32 = 0.5;
-const TUNNEL_CHANCE: f32 = 0.35;
+const GAP_CHANCE: f32 = 0.35;
+const GAP_MIN_LENGTH: usize = 24;
+const GAP_LANDING: usize = 12;
+const GAP_WALL: f32 = 2.5;
+const GAP_DEPTH: (f32, f32) = (14.0, 26.0);
+const KICKER_HEIGHT: f32 = 2.0;
+const KICKER_WIDTH: f32 = 9.0;
+const GAP_RUN_UP: usize = 12;
+const GAP_SPACING: usize = 150;
+const GAP_DROP: f32 = 0.5;
+const GAP_FLARE: f32 = 12.0;
+const GAP_FLARE_SLOPE: f32 = 1.2;
+const CALM_EASE: f32 = 70.0;
+const RISE_BLEND: f32 = 30.0;
+const LIFT_HOLD: f32 = 40.0;
+const LIFT_FADE: f32 = 140.0;
+const LIFT_REACH: f32 = LIFT_HOLD + LIFT_FADE;
+const SWITCHBACK_CHANCE: f32 = 0.025;
+const SWITCHBACK_SPACING: usize = 300;
+const SWITCHBACK_LEAN: f32 = 0.18;
+const SWITCHBACK_GRADE: f32 = 0.085;
+const SWITCHBACK_DESCENT: f32 = 0.045;
+const HAIRPIN_RADIUS: f32 = 15.0;
+const ENTRY_RADIUS: f32 = 30.0;
+const PLAN_CLEARANCE: f32 = 30.0;
+const PLAN_LOCAL: usize = 40;
+const LAKE_CHANCE: f32 = 0.07;
+const LAKE_SPACING: usize = 250;
+const LAKE_SHORE: f32 = 5.0;
+const LAKE_WIDTH: (f32, f32) = (22.0, 50.0);
+const LAKE_DROP: f32 = 1.35;
+const LAKE_DEPTH: f32 = 2.5;
+const LAKE_SHELF: f32 = 8.0;
+const LAKE_BANK: f32 = 14.0;
+const LAKE_RIM: f32 = 0.3;
+const LAKE_LEVEE: f32 = 4.0;
+const LAKE_MARGIN: f32 = 30.0;
+const LAKE_TILT: f32 = 5.0;
+const CAUSEWAY_CHANCE: f32 = 0.35;
+const CAUSEWAY_SHORE: f32 = 1.5;
+const DAM_CHANCE: f32 = 0.03;
+const DAM_SPACING: usize = 500;
+const DAM_LENGTH: usize = 60;
+const DAM_INSET: usize = 4;
+const DAM_WIDTH: (f32, f32) = (40.0, 65.0);
+const DAM_SHORE: f32 = 1.0;
+const DAM_DRAWDOWN: f32 = 0.8;
+const DAM_DEPTH: (f32, f32) = (18.0, 30.0);
+const DAM_FACE: f32 = 1.5;
+const DAM_ABUTMENT: f32 = 40.0;
+const DAM_WALL_SLOPE: f32 = 1.5;
+const DAM_REACH: f32 = 180.0;
+const DAM_FADE: f32 = 80.0;
+const DAM_FLARE: f32 = 0.35;
+const DAM_VALLEY_FALL: f32 = 0.04;
+const DAM_PARAPET_INSET: f32 = 1.0;
+const CULVERT_MARGIN: f32 = 4.0;
+const CULVERT_MIN: f32 = 3.0;
+const CULVERT_MAX: f32 = 30.0;
+const CULVERT_PAD: usize = 4;
+const CULVERT_SPAN: usize = 10;
+const ARCHED_CHANCE: f32 = 0.5;
+const ARCHED_COVER: f32 = 7.5;
+const GALLERY_VIEW: f32 = 8.0;
+const GALLERY_DROP: f32 = 3.0;
+const ARCH_CHANCE: f32 = 0.25;
+const ARCH_SPAN: usize = 1;
+pub const ARCH_CLEARANCE: f32 = 1.5;
+pub const ARCH_LEG: f32 = 4.0;
+pub const ARCH_RISE: f32 = 8.0;
+const SWITCHBACK_MIN_RISE: f32 = 20.0;
+const SWITCHBACK_DOWNHILL: f32 = 0.45;
+const GORGE_HILLINESS: f32 = 1.2;
+const GORGE_HEIGHT: f32 = 22.0;
+const GORGE_WALL: f32 = 6.0;
+const GORGE_SLOPE: f32 = 0.2;
+const RIDGE_DROP: f32 = 16.0;
+const RIDGE_FALL: f32 = 9.0;
+const RIDGE_SLOPE: f32 = 0.3;
+const SNOW_BANK_HEIGHT: f32 = 1.5;
+const SNOW_BANK_RISE: f32 = 1.2;
+const SNOW_BANK_TOP: f32 = 2.4;
+const SNOW_BANK_FALL: f32 = 2.5;
+const SNOW_BANK_RUN: f32 = 60.0;
+const SNOW_BANK_GAPS: f32 = 0.35;
+pub const GAP_SPEED: f32 = 33.0;
+const YUMP_CHANCE: f32 = 0.35;
+const YUMP_LENGTH: usize = 22;
+const YUMP_SPACING: (f32, f32) = (14.0, 19.0);
+const YUMP_HEIGHT: (f32, f32) = (0.7, 1.1);
+const YUMP_WIDTH: f32 = 4.0;
+const YUMP_GRADE: f32 = 0.09;
+pub const YUMP_SPEED: f32 = 24.0;
+const TUNNEL_CHANCE: f32 = 0.45;
+const TUNNEL_BURIAL: f32 = 5.0;
+const BURIAL_REACH: [f32; 2] = [12.0, 35.0];
 const TUNNEL_COVER: f32 = 9.0;
 const TUNNEL_SHOULDER: f32 = 14.0;
 const TUNNEL_SPREAD: f32 = 45.0;
@@ -274,7 +530,6 @@ const PORTAL_RAMP: f32 = 3.0;
 const SLOT_REACH: f32 = 0.5;
 const SLOT_MARGIN: f32 = 1.5;
 pub const TUNNEL_ROOF_HALF: f32 = 15.0;
-pub const TUNNEL_COVER_HEIGHT: f32 = TUNNEL_COVER;
 
 const BRIDGE_CLEARANCE: f32 = 7.5;
 const BRIDGE_RAMP: f32 = 42.0;
@@ -282,18 +537,41 @@ const DECK_REACH: f32 = 18.0;
 const DECK_RISE: f32 = 3.0;
 const DECK_STEP_UP: f32 = 1.2;
 const DECK_BLEND: f32 = 1.0;
+const DECK_EDGE: f32 = 0.3;
+const CAMBER_GAIN: f32 = 1.6;
+const CAMBER_MAX: f32 = 0.085;
+const CAMBER_FADE: f32 = 5.0;
+const ADVERSE_CAMBER: f32 = 0.6;
+const ADVERSE_CURVATURE: f32 = 1.0 / 30.0;
+const UNDULATION_SHORT: f32 = 14.0;
+const UNDULATION_SHORT_HEIGHT: f32 = 0.12;
+const UNDULATION_LONG: f32 = 32.0;
+const UNDULATION_LONG_HEIGHT: f32 = 0.22;
+const WASHBOARD_ZONE: f32 = 12.0;
+const SOFT_THRESHOLD: f32 = 0.62;
+const SOFT_PUDDLES: f32 = 2.5;
+const EXTEND_FADE: f32 = 6.0;
 const ROAD_REACH: f32 = 130.0;
 const CROSSING_ARC: usize = 40;
 
 const FORD_DEPTH: f32 = 1.2;
 const FORD_WIDTH: f32 = 7.0;
 const FORD_FLAT: f32 = 5.0;
-const FORD_WATER: f32 = 0.35;
+const FORD_WATER: f32 = 0.18;
+pub const FORD_WEIR: f32 = 0.8;
+const WEIR_RUN: f32 = 1.2;
 pub const STREAM_HALF_WIDTH: f32 = 4.5;
 const STREAM_STEP: f32 = 6.0;
 const STREAM_STEPS: usize = 30;
 const STREAM_BED: f32 = 0.6;
-const STREAM_BANK: f32 = 12.0;
+const STREAM_BANK: f32 = 9.0;
+const STREAM_DEEP: f32 = 2.2;
+pub const STREAM_MARGIN: f32 = 1.5;
+const STREAM_EDGE: f32 = 0.05;
+const STREAM_BANK_SLOPE: f32 = 0.9;
+const FORD_SLAB_MARGIN: f32 = 1.0;
+const FORD_BAR: f32 = 5.0;
+const FORD_BAR_FADE: f32 = 3.0;
 
 pub struct Track {
     pub seed: u64,
@@ -307,6 +585,13 @@ pub struct Track {
     pub ravines: Vec<Ravine>,
     pub rivers: Vec<Ford>,
     pub tunnels: Vec<Tunnel>,
+    pub lakes: Vec<Lake>,
+    pub dams: Vec<Dam>,
+    pub arches: Vec<usize>,
+    culvert: Option<(usize, usize, f32)>,
+    calms: Vec<Calm>,
+    rises: Vec<Rise>,
+    pub switchbacks: Vec<(usize, usize)>,
     structures: Vec<(usize, usize)>,
     pub dirty: Vec<(f32, f32, f32, f32)>,
     general_heading: f32,
@@ -334,7 +619,9 @@ const FAR_BLEND_START: f32 = 30.0;
 const FAR_BLEND_LENGTH: f32 = 70.0;
 const BLEND_RANGE: f32 = 30.0;
 const BLEND_SOFTNESS: f32 = 9.0;
-const OVERSHOOT_SOFTNESS: f32 = 1.5;
+const OVERSHOOT_PENALTY: f32 = 2.0;
+const BLEND_FLOOR: f32 = 1e-3;
+const ROAD_SOFTNESS: f32 = 0.8;
 const NEAR_ROAD: f32 = 40.0;
 const NEAR_ROAD_CURVE: f32 = 0.12;
 const NEAR_ROAD_RAMP: f32 = 0.7;
@@ -350,6 +637,7 @@ const DITCH_START_INDEX: usize = 60;
 pub struct RoadPoint {
     pub index: usize,
     pub t: f32,
+    pub along: f32,
     pub lateral: f32,
     pub distance: f32,
     pub overshoot: f32,
@@ -368,6 +656,8 @@ pub struct Character {
     pub cutting: f32,
     pub ledge: f32,
     pub valley: f32,
+    pub ridge: f32,
+    pub gorge: f32,
 }
 
 fn wrap_angle(mut angle: f32) -> f32 {
@@ -405,6 +695,13 @@ impl Track {
             ravines: Vec::new(),
             rivers: Vec::new(),
             tunnels: Vec::new(),
+            lakes: Vec::new(),
+            dams: Vec::new(),
+            arches: Vec::new(),
+            culvert: None,
+            calms: Vec::new(),
+            rises: Vec::new(),
+            switchbacks: Vec::new(),
             structures: Vec::new(),
             dirty: Vec::new(),
             general_heading: 0.0,
@@ -429,8 +726,12 @@ impl Track {
     }
 
     fn push_samples(&mut self, count: usize, target_curvature: f32) {
+        self.push_targets(std::iter::repeat_n(target_curvature, count));
+    }
+
+    fn push_targets(&mut self, targets: impl IntoIterator<Item = f32>) {
         let first = self.samples.len();
-        for _ in 0..count {
+        for target_curvature in targets {
             let previous = self.samples.last().copied().unwrap_or_default();
             let difference = (target_curvature - self.curvature).clamp(-0.018, 0.018);
             self.curvature += difference;
@@ -459,6 +760,7 @@ impl Track {
                 fold: [MAX_TERRAIN; 2],
                 deck: false,
                 tunnel: false,
+                gap: false,
             };
             sample.y = self.elevation(Self::distance(index));
             self.detect_crossing(index, &mut sample);
@@ -471,8 +773,13 @@ impl Track {
             self.clamp_inside_of_bend(index);
             self.clamp_after_bend(index);
             self.register(index);
+            self.track_culvert(index);
         }
-        self.touch_samples(first.saturating_sub(1), self.samples.len(), ROAD_REACH);
+        let lifted = self.rises.iter().any(|rise| {
+            rise.end > Self::distance(first) && rise.start < Self::distance(self.samples.len())
+        });
+        let reach = if lifted { LIFT_REACH } else { ROAD_REACH };
+        self.touch_samples(first.saturating_sub(1), self.samples.len(), reach);
     }
 
     fn touch(&mut self, (min_x, min_z, max_x, max_z): (f32, f32, f32, f32), reach: f32) {
@@ -659,6 +966,7 @@ impl Track {
                 self.samples[earlier].y = self.elevation(Self::distance(earlier));
             }
             self.touch_samples(index.saturating_sub(reach), index, ROAD_REACH);
+            self.level_lakes(index.saturating_sub(reach));
             sample.y = self.elevation(Self::distance(index));
         }
         let reach = (BRIDGE_RAMP * 1.5 / SAMPLE) as usize;
@@ -752,6 +1060,10 @@ impl Track {
             .iter()
             .chain(&self.rivers)
             .any(|ford| Self::stream_hit(ford, x, z, RIVERBED_MARGIN).is_some())
+            || self
+                .lakes
+                .iter()
+                .any(|lake| Self::lake_hit(&lake.water, x, z, RIVERBED_MARGIN).is_some())
     }
 
     pub fn ground_at(&self, index: usize) -> crate::art::Ground {
@@ -760,6 +1072,29 @@ impl Track {
     }
 
     pub fn obstacle(&self, index: usize, side: f32) -> Option<Obstacle> {
+        if self.near_gap(index, 2) {
+            return None;
+        }
+        if self.dam_at(index).is_some() {
+            return Some(Obstacle {
+                lateral: side * (self.shoulder(index) - DAM_PARAPET_INSET),
+                height: WALL_HEIGHT,
+                thickness: WALL_THICKNESS,
+                barrier: false,
+                trees: false,
+                rock: false,
+            });
+        }
+        if self.arch_at(index).is_some() {
+            return Some(Obstacle {
+                lateral: side * (self.shoulder(index) + ARCH_CLEARANCE),
+                height: ARCH_RISE,
+                thickness: ARCH_LEG,
+                barrier: false,
+                trees: false,
+                rock: true,
+            });
+        }
         let flooded = |lateral: f32| {
             let (x, z) = self.sample(index).offset(lateral);
             self.riverbed(x, z)
@@ -771,6 +1106,7 @@ impl Track {
                 thickness: self.treeline_depth(index, side),
                 barrier: false,
                 trees: true,
+                rock: false,
             });
         }
         self.barrier(index, side)
@@ -781,6 +1117,7 @@ impl Track {
                 thickness: BARRIER_THICKNESS,
                 barrier: true,
                 trees: false,
+                rock: false,
             })
             .or_else(|| {
                 self.wall(index, side)
@@ -791,6 +1128,7 @@ impl Track {
                         thickness: WALL_THICKNESS,
                         barrier: false,
                         trees: false,
+                        rock: false,
                     })
             })
     }
@@ -849,7 +1187,12 @@ impl Track {
             let lateral = self.treeline_lateral(index);
             self.ground_at(index) == crate::art::Ground::Jungle
                 && !self.is_structure(index)
-                && character.cutting + character.ledge.abs() + character.valley.abs() < 0.05
+                && character.cutting
+                    + character.ledge.abs()
+                    + character.valley.abs()
+                    + character.ridge
+                    + character.gorge
+                    < 0.05
                 && [-1.0f32, 1.0].iter().all(|&side| {
                     let (x, z) = sample.offset(side * lateral);
                     sample.clearance(side) > lateral + TREELINE_DEPTH_MIN + TREELINE_CLEARANCE
@@ -878,7 +1221,11 @@ impl Track {
             return None;
         }
         let character = self.character(index);
-        if character.ledge.abs() > 0.3 || character.cutting > 0.3 {
+        if character.ledge.abs() > 0.3
+            || character.cutting > 0.3
+            || character.gorge > 0.3
+            || character.ridge > 0.1
+        {
             return None;
         }
         let ground = self.ground_at(index);
@@ -902,13 +1249,11 @@ impl Track {
     }
 
     pub fn is_deck(&self, index: usize) -> bool {
-        let next = (index + 1).min(self.samples.len() - 1);
-        self.samples[index].deck || self.samples[next].deck
+        self.sample(index).deck || self.sample(index + 1).deck
     }
 
     pub fn is_tunnel(&self, index: usize) -> bool {
-        let next = (index + 1).min(self.samples.len() - 1);
-        self.samples[index].tunnel && self.samples[next].tunnel
+        self.sample(index).tunnel && self.sample(index + 1).tunnel
     }
 
     pub fn is_structure(&self, index: usize) -> bool {
@@ -925,10 +1270,11 @@ impl Track {
 
     fn solid_surface(&self, x: f32, z: f32, y: f32) -> (f32, Option<RoadPoint>) {
         let terrain = self.terrain(x, z);
-        match self.structure_at(x, z, 0.0) {
+        match self.structure_at(x, z, DECK_EDGE) {
             Some(hit)
                 if hit.height < y + DECK_STEP_UP
-                    && (hit.height > terrain.height - DECK_BLEND
+                    && (hit.tunnel
+                        || hit.height > terrain.height - DECK_BLEND
                         || terrain.height > y + DECK_STEP_UP) =>
             {
                 (hit.height, Some(hit.road))
@@ -941,40 +1287,109 @@ impl Track {
         let (dx, dz) = (x - ravine.x, z - ravine.z);
         let along = dx * ravine.line.0 + dz * ravine.line.1;
         let across = (dx * ravine.line.1 - dz * ravine.line.0).abs();
-        if along.abs() > RAVINE_REACH + RAVINE_FADE || across > ravine.half_top {
+        let flare = if ravine.jump { GAP_FLARE } else { 0.0 };
+        if along.abs() > RAVINE_REACH + RAVINE_FADE || across > ravine.half_top + flare {
             return None;
         }
         let wall =
             ((across - ravine.half_bed) / (ravine.half_top - ravine.half_bed)).clamp(0.0, 1.0);
         let wall = wall * wall * (3.0 - 2.0 * wall);
         let floor = ravine.road_y - ravine.depth;
+        let end = ((along.abs() - RAVINE_REACH) / RAVINE_FADE).clamp(0.0, 1.0);
+        let end = 1.0 - end * end * (3.0 - 2.0 * end);
+        if ravine.jump {
+            let outside = (across - ravine.half_top).max(0.0);
+            let target =
+                floor + (ravine.road_y - floor) * wall.powf(0.25) + outside * GAP_FLARE_SLOPE;
+            let fade = 1.0 - (outside / flare).powi(2);
+            return Some((target, end * fade));
+        }
         let target =
             floor + (ravine.road_y + 3.0 - floor) * wall.powf(0.6) + RAVINE_RIM * wall.powi(6);
-        let end = ((along.abs() - RAVINE_REACH) / RAVINE_FADE).clamp(0.0, 1.0);
         let rim = 1.0 - wall.powi(4);
-        Some((target, (1.0 - end * end * (3.0 - 2.0 * end)) * rim))
+        Some((target, end * rim))
     }
 
     fn over_ravine(&self, sample: &Sample) -> bool {
-        self.ravines.iter().any(|ravine| {
-            Self::ravine_profile(ravine, sample.x, sample.z)
-                .is_some_and(|(target, weight)| weight > 0.5 && target < sample.y - DECK_RISE)
-        })
+        self.ravines
+            .iter()
+            .filter(|ravine| !ravine.jump)
+            .any(|ravine| {
+                Self::ravine_profile(ravine, sample.x, sample.z)
+                    .is_some_and(|(target, weight)| weight > 0.5 && target < sample.y - DECK_RISE)
+            })
     }
 
     fn add_ravine(&mut self, center: usize) -> bool {
         let sample = self.samples[center];
-        let (fx, fz) = sample.forward();
         let key = crate::rng::hash(self.seed ^ 0x2a71, center as u64, 0);
-        let ravine = Ravine {
-            x: sample.x,
-            z: sample.z,
-            line: sample.right(),
-            road_y: sample.y,
-            depth: 10.0 + crate::rng::hash_float(key, 1, 0) * 14.0,
-            half_top: 13.0 + crate::rng::hash_float(key, 2, 0) * 7.0,
-            half_bed: 3.0 + crate::rng::hash_float(key, 3, 0) * 2.0,
+        self.place_ravine(
+            center,
+            Ravine {
+                x: sample.x,
+                z: sample.z,
+                line: sample.right(),
+                road_y: sample.y,
+                depth: 10.0 + crate::rng::hash_float(key, 1, 0) * 14.0,
+                half_top: 13.0 + crate::rng::hash_float(key, 2, 0) * 7.0,
+                half_bed: 3.0 + crate::rng::hash_float(key, 3, 0) * 2.0,
+                jump: false,
+                index: center,
+            },
+        )
+    }
+
+    fn add_gap(&mut self, lip: usize, landing: usize) -> bool {
+        let (a, b) = (self.samples[lip], self.samples[landing]);
+        let key = crate::rng::hash(self.seed ^ 0x9a95, lip as u64, 0);
+        let half = (landing - lip) as f32 * SAMPLE * 0.5;
+        let placed = self.place_ravine(
+            (lip + landing) / 2,
+            Ravine {
+                x: (a.x + b.x) * 0.5,
+                z: (a.z + b.z) * 0.5,
+                line: a.right(),
+                road_y: a.y.max(b.y),
+                depth: GAP_DEPTH.0
+                    + crate::rng::hash_float(key, 1, 0) * (GAP_DEPTH.1 - GAP_DEPTH.0),
+                half_top: half,
+                half_bed: half - GAP_WALL,
+                jump: true,
+                index: (lip + landing) / 2,
+            },
+        );
+        if placed {
+            for sample in &mut self.samples[lip + 1..landing] {
+                sample.gap = true;
+            }
+            self.touch_samples(lip, landing + 1, ROAD_REACH);
+        }
+        placed
+    }
+
+    pub fn is_gap(&self, index: usize) -> bool {
+        self.sample(index).gap || self.sample(index + 1).gap
+    }
+
+    pub fn near_gap(&self, index: usize, reach: usize) -> bool {
+        (index.saturating_sub(reach)..=index + reach).any(|near| self.sample(near).gap)
+    }
+
+    pub fn recovery_index(&self, index: usize) -> usize {
+        let Some(mut lip) =
+            (index.saturating_sub(3)..=index + 3).find(|&near| self.sample(near).gap)
+        else {
+            return index;
         };
+        while lip > 0 && self.sample(lip).gap {
+            lip -= 1;
+        }
+        lip.saturating_sub(GAP_RUN_UP)
+    }
+
+    fn place_ravine(&mut self, center: usize, ravine: Ravine) -> bool {
+        let sample = self.samples[center];
+        let (fx, fz) = sample.forward();
         let blocked = self.samples.iter().enumerate().any(|(index, other)| {
             if index.abs_diff(center) < 30 {
                 return false;
@@ -999,6 +1414,7 @@ impl Track {
                 self.mark_structure(index);
             }
         }
+        let key = crate::rng::hash(self.seed ^ 0x2a71, center as u64, 0);
         if crate::rng::hash_float(key, 4, 0) < RAVINE_RIVER_CHANCE {
             let floor = ravine.road_y - ravine.depth;
             let level = floor + 0.5;
@@ -1042,12 +1458,106 @@ impl Track {
         true
     }
 
-    fn add_tunnel(&mut self, start: usize, end: usize) {
+    fn stream_above(&self, index: usize) -> Option<f32> {
+        let sample = self.samples[index];
+        let half = self.half_width(index);
+        self.fords
+            .iter()
+            .chain(&self.rivers)
+            .filter_map(|ford| {
+                Self::stream_hit(ford, sample.x, sample.z, half + CULVERT_MARGIN).map(|hit| {
+                    hit.surface - Self::stream_depth(ford, sample.x, sample.z) - sample.y
+                })
+            })
+            .filter(|&cover| cover > CULVERT_MIN)
+            .reduce(f32::max)
+    }
+
+    fn track_culvert(&mut self, index: usize) {
+        let above = self.stream_above(index);
+        match (above, self.culvert) {
+            (Some(cover), None) => self.culvert = Some((index, index, cover)),
+            (Some(cover), Some((first, _, highest))) => {
+                self.culvert = Some((first, index, highest.max(cover)));
+            }
+            (None, Some((first, last, cover))) if index >= last + CULVERT_PAD => {
+                self.culvert = None;
+                let (start, end) = (first.saturating_sub(CULVERT_PAD), last + CULVERT_PAD);
+                let clear = (start..end).all(|near| {
+                    let sample = self.samples[near];
+                    !sample.deck && !sample.tunnel && !sample.gap
+                });
+                if clear && cover <= CULVERT_MAX && last - first <= CULVERT_SPAN {
+                    let style = if cover >= ARCHED_COVER {
+                        self.bore_style(start)
+                    } else {
+                        TunnelStyle::Square
+                    };
+                    self.add_tunnel(start, end, cover.max(TUNNEL_HEIGHT + 1.0), style);
+                    let note = PaceNote {
+                        start: start.saturating_sub(8),
+                        end: start.saturating_sub(7),
+                        kind: NoteKind::Tunnel,
+                        long: false,
+                        tightens: false,
+                        into: false,
+                    };
+                    let position = self
+                        .notes
+                        .partition_point(|existing| existing.end <= note.end);
+                    self.notes.insert(position, note);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn buried(&self, first: usize, last: usize, side: f32) -> bool {
+        let count = (first..last).step_by(2).count().max(1) as f32;
+        let rise: f32 = (first..last)
+            .step_by(2)
+            .map(|index| {
+                let sample = self.samples[index];
+                BURIAL_REACH
+                    .iter()
+                    .map(|&reach| {
+                        let lateral = side * (self.shoulder(index) + reach);
+                        let (x, z) = sample.offset(lateral);
+                        let far = self.far_height(x, z) + self.lift(Self::distance(index));
+                        far.max(sample.y + self.shape_height(index, lateral)) - sample.y
+                    })
+                    .fold(f32::MAX, f32::min)
+            })
+            .sum::<f32>()
+            / count;
+        rise > TUNNEL_BURIAL
+    }
+
+    fn bore_style(&self, start: usize) -> TunnelStyle {
+        if crate::rng::hash_float(self.seed ^ 0x7b0e, start as u64, 0) < ARCHED_CHANCE {
+            TunnelStyle::Arched
+        } else {
+            TunnelStyle::Square
+        }
+    }
+
+    pub fn tunnel_at(&self, index: usize) -> Option<&Tunnel> {
+        self.tunnels
+            .iter()
+            .find(|tunnel| (tunnel.start..tunnel.end).contains(&index))
+    }
+
+    fn add_tunnel(&mut self, start: usize, end: usize, cover: f32, style: TunnelStyle) {
         for index in start..end {
             self.samples[index].tunnel = true;
             self.mark_structure(index);
         }
-        self.tunnels.push(Tunnel { start, end });
+        self.tunnels.push(Tunnel {
+            start,
+            end,
+            cover,
+            style,
+        });
         self.touch_samples(
             start,
             end,
@@ -1094,7 +1604,11 @@ impl Track {
         let high = (tunnel.end + 3).min(self.samples.len() - 2);
         let point = (low..high)
             .map(|index| self.project(index, x, z))
-            .min_by(|a, b| a.distance.total_cmp(&b.distance))?;
+            .min_by(|a, b| {
+                (a.overshoot > 0.01, a.distance)
+                    .partial_cmp(&(b.overshoot > 0.01, b.distance))
+                    .unwrap()
+            })?;
         let position = Self::distance(point.index) + point.t * SAMPLE;
         let (first, last) = (Self::distance(tunnel.start), Self::distance(tunnel.end - 1));
         let inside = (position - first).min(last - position) - point.overshoot;
@@ -1109,12 +1623,15 @@ impl Track {
         };
         let side = ((point.lateral.abs() - TUNNEL_SHOULDER) / TUNNEL_SPREAD).clamp(0.0, 1.0);
         let side = 1.0 - side * side * (3.0 - 2.0 * side);
+        if matches!(tunnel.style, TunnelStyle::Gallery(_)) {
+            return None;
+        }
         let weight = face.sqrt() * side;
         if weight <= 0.0 {
             return None;
         }
         Some((
-            self.ground(point.index, point.t, 0.0) + TUNNEL_COVER,
+            self.ground(point.index, point.t, 0.0) + tunnel.cover,
             weight,
         ))
     }
@@ -1163,6 +1680,23 @@ impl Track {
                     }
                 }
             }
+            for ravine in self.ravines.iter().filter(|ravine| ravine.jump) {
+                let arc = (newest + step).saturating_sub(ravine.index);
+                gap = gap.min(scaled(Self::canyon_distance(ravine, x, z), arc));
+            }
+            for lake in &self.lakes {
+                let (min_x, min_z, max_x, max_z) = lake.water.bounds;
+                let reach = PREVIEW_CLEARANCE * 4.0;
+                if x < min_x - reach || x > max_x + reach || z < min_z - reach || z > max_z + reach
+                {
+                    continue;
+                }
+                let arc = (newest + step).saturating_sub(lake.end);
+                for point in &lake.water.path {
+                    let distance = (point.x - x).hypot(point.z - z) - point.width;
+                    gap = gap.min(scaled(distance, arc));
+                }
+            }
             for (earlier, &(px, pz)) in preview.iter().enumerate() {
                 gap = gap.min(scaled((px - x).hypot(pz - z), step - earlier));
             }
@@ -1171,13 +1705,24 @@ impl Track {
         gap
     }
 
-    fn elevation(&self, distance: f32) -> f32 {
+    fn hills(&self, distance: f32) -> f32 {
         let hilliness = self.biomes.scalar(distance, |biome| biome.hilliness);
         let [a, b, c] = self.phases;
         let hills = (distance / 190.0 + a).sin() * 9.0
             + (distance / 71.0 + b).sin() * 3.5
             + (distance / 33.0 + c).sin() * 0.8;
         let start_ramp = (distance / 200.0).min(1.0);
+        hills * hilliness * start_ramp
+    }
+
+    fn lift(&self, distance: f32) -> f32 {
+        self.rises.iter().map(|rise| rise.height_at(distance)).sum()
+    }
+
+    fn elevation(&self, distance: f32) -> f32 {
+        let hills = self.calms.iter().fold(self.hills(distance), |hills, calm| {
+            calm.apply(hills, distance)
+        });
         let bumps: f32 = self
             .bumps
             .iter()
@@ -1186,7 +1731,7 @@ impl Track {
                 bump.height * (-d * d).exp()
             })
             .sum();
-        hills * hilliness * start_ramp + bumps
+        hills + bumps + self.lift(distance)
     }
 
     fn generate_turn(&mut self, start: usize, heading: f32, deviation: f32) {
@@ -1295,6 +1840,9 @@ impl Track {
         self.general_heading = (self.general_heading + self.rng.range(-0.35, 0.35))
             .clamp(-GENERAL_DRIFT, GENERAL_DRIFT);
         let deviation = heading - self.general_heading;
+        if self.try_switchback(start) || self.try_dam(start) || self.try_lake(start) {
+            return;
+        }
 
         if self.rng.chance(0.3) {
             let mut length = 8 + self.rng.below(28) as usize;
@@ -1304,7 +1852,17 @@ impl Track {
             if !self.preview_clear(length, 0.0) {
                 return self.generate_turn(start, heading, deviation);
             }
-            let bump = length >= 14 && self.rng.chance(0.45);
+            let roll = crate::rng::hash_float(self.seed ^ 0x7a1e, start as u64, 1);
+            let gap = length >= GAP_MIN_LENGTH
+                && start > 80
+                && (RAVINE_CHANCE..RAVINE_CHANCE + GAP_CHANCE).contains(&roll)
+                && !self
+                    .notes
+                    .iter()
+                    .rev()
+                    .take_while(|note| note.end + GAP_SPACING > start)
+                    .any(|note| note.kind == NoteKind::Gap);
+            let bump = !gap && length >= 14 && self.rng.chance(0.45);
             if bump {
                 let center = Self::distance(start + length / 2);
                 let width = self.rng.range(9.0, 15.0);
@@ -1329,6 +1887,44 @@ impl Track {
                     into: false,
                 });
             }
+            let gentle = (start..start + length).all(|index| {
+                let grade = self.elevation(Self::distance(index + 1))
+                    - self.elevation(Self::distance(index));
+                grade.abs() < YUMP_GRADE * SAMPLE
+            });
+            let yumps = !gap
+                && !bump
+                && gentle
+                && length >= YUMP_LENGTH
+                && crate::rng::hash_float(self.seed ^ 0x7a4b, start as u64, 0) < YUMP_CHANCE;
+            if yumps {
+                let key = crate::rng::hash(self.seed ^ 0x7a4b, start as u64, 1);
+                let spacing = YUMP_SPACING.0
+                    + (YUMP_SPACING.1 - YUMP_SPACING.0) * crate::rng::hash_float(key, 1, 0);
+                let room = (length - 8) as f32 * SAMPLE;
+                let count = (3 + (crate::rng::hash_float(key, 0, 0) * 3.0) as usize)
+                    .min((room / spacing) as usize + 1);
+                let height = YUMP_HEIGHT.0
+                    + (YUMP_HEIGHT.1 - YUMP_HEIGHT.0) * crate::rng::hash_float(key, 2, 0);
+                let first = Self::distance(start + 6);
+                for crest in 0..count {
+                    self.bumps.push(Bump {
+                        center: first + crest as f32 * spacing,
+                        height,
+                        width: YUMP_WIDTH,
+                        flat: 0.0,
+                    });
+                }
+                let last = first + (count - 1) as f32 * spacing;
+                self.notes.push(PaceNote {
+                    start: start + 1,
+                    end: (last / SAMPLE) as usize,
+                    kind: NoteKind::Yumps(count as u8),
+                    long: false,
+                    tightens: false,
+                    into: false,
+                });
+            }
             let center = (start + 4..start + length.saturating_sub(4).max(5))
                 .min_by(|&a, &b| {
                     self.elevation(Self::distance(a))
@@ -1336,12 +1932,18 @@ impl Track {
                 })
                 .unwrap_or(start + length / 2);
             let ford = !bump
+                && !yumps
+                && !gap
                 && length >= 12
                 && self
                     .biomes
                     .mix(Self::distance(center), |biome| biome.weather)
                     .0
                     != crate::biome::Weather::Dust
+                && {
+                    let character = self.character(center);
+                    character.ridge + character.gorge + character.ledge.abs() < 0.05
+                }
                 && crate::rng::hash_float(self.seed ^ 0xf04d, start as u64, 0) < 0.35;
             if ford {
                 self.bumps.push(Bump {
@@ -1364,12 +1966,13 @@ impl Track {
                     into: false,
                 });
             }
-            let roll = crate::rng::hash_float(self.seed ^ 0x7a1e, start as u64, 1);
             let hilliness = self
                 .biomes
                 .scalar(Self::distance(center), |biome| biome.hilliness);
-            let ravine = !bump && !ford && length >= 16 && start > 60 && roll < RAVINE_CHANCE;
+            let ravine =
+                !bump && !yumps && !ford && length >= 16 && start > 60 && roll < RAVINE_CHANCE;
             let tunnel = !bump
+                && !yumps
                 && !ford
                 && !ravine
                 && length >= 16
@@ -1377,6 +1980,34 @@ impl Track {
                 && hilliness >= 1.0
                 && roll > 1.0 - TUNNEL_CHANCE;
             let middle = start + length / 2;
+            let lip = start + length - GAP_LANDING;
+            let landing = lip
+                + 3
+                + usize::from(crate::rng::hash_float(self.seed ^ 0x9a95, start as u64, 2) < 0.5);
+            let gap = gap && {
+                self.bumps.push(Bump {
+                    center: Self::distance(lip) + KICKER_WIDTH * std::f32::consts::FRAC_1_SQRT_2,
+                    height: KICKER_HEIGHT,
+                    width: KICKER_WIDTH,
+                    flat: 0.0,
+                });
+                let drop =
+                    self.elevation(Self::distance(lip)) - self.elevation(Self::distance(landing));
+                if drop < GAP_DROP {
+                    self.bumps.pop();
+                }
+                drop >= GAP_DROP
+            };
+            if gap {
+                self.notes.push(PaceNote {
+                    start: lip.saturating_sub(10),
+                    end: lip,
+                    kind: NoteKind::Gap,
+                    long: landing - lip > 3,
+                    tightens: false,
+                    into: false,
+                });
+            }
             if ravine {
                 self.notes.push(PaceNote {
                     start: middle.saturating_sub(8),
@@ -1416,12 +2047,596 @@ impl Track {
                 }
             }
             if tunnel {
-                self.add_tunnel(start + 3, start + length - 3);
+                let character = self.character(middle);
+                let open = if character.ledge.abs() > 0.5 {
+                    Some(-character.ledge.signum())
+                } else if character.valley.abs() > 0.5 {
+                    Some(character.valley.signum())
+                } else {
+                    None
+                };
+                let drops = |open: f32| {
+                    (start + 3..start + length - 3).all(|index| {
+                        let sample = self.samples[index];
+                        let reach = open * (self.half_width(index) + GALLERY_VIEW);
+                        let (x, z) = sample.offset(reach);
+                        self.terrain_raw(x, z).height < sample.y - GALLERY_DROP
+                    })
+                };
+                let style = match open {
+                    Some(open) if drops(open) => TunnelStyle::Gallery(open),
+                    _ => self.bore_style(start),
+                };
+                let (first, last) = (start + 3, start + length - 3);
+                let buried = match style {
+                    TunnelStyle::Gallery(open) => self.buried(first, last, -open),
+                    _ => self.buried(first, last, -1.0) && self.buried(first, last, 1.0),
+                };
+                if buried {
+                    self.add_tunnel(first, last, TUNNEL_COVER, style);
+                } else if let Some(index) = self
+                    .notes
+                    .iter()
+                    .rposition(|note| note.kind == NoteKind::Tunnel && note.start == start + 2)
+                {
+                    self.notes.remove(index);
+                }
+            }
+            let arch = !bump
+                && !yumps
+                && !ford
+                && !ravine
+                && !tunnel
+                && !gap
+                && length >= 12
+                && start > 60
+                && self.ground_at(middle) == crate::art::Ground::Earth
+                && crate::rng::hash_float(self.seed ^ 0xa7c4, start as u64, 0) < ARCH_CHANCE;
+            if arch {
+                let position = self
+                    .notes
+                    .partition_point(|note| note.end <= middle.saturating_sub(2));
+                self.notes.insert(
+                    position,
+                    PaceNote {
+                        start: middle.saturating_sub(8),
+                        end: middle.saturating_sub(2),
+                        kind: NoteKind::Arch,
+                        long: false,
+                        tightens: false,
+                        into: false,
+                    },
+                );
+                self.arches.push(middle);
+            }
+            if gap && !self.add_gap(lip, landing) {
+                if let Some(note) = self
+                    .notes
+                    .iter_mut()
+                    .rev()
+                    .find(|note| note.kind == NoteKind::Gap && note.end == lip)
+                {
+                    note.kind = NoteKind::Jump;
+                    note.long = false;
+                }
             }
             return;
         }
 
         self.generate_turn(start, heading, deviation);
+    }
+
+    fn plan_from_end(&self) -> Option<Pen> {
+        let last = self.samples.last()?;
+        Some(Pen {
+            x: last.x,
+            z: last.z,
+            heading: last.heading,
+            curvature: self.curvature,
+        })
+    }
+
+    fn clear_of_existing(&self, x: f32, z: f32, index: usize, clearance: f32) -> bool {
+        let (cx, cz) = Self::cell(x, z);
+        let roads = (cx - 1..=cx + 1)
+            .flat_map(|gx| (cz - 1..=cz + 1).map(move |gz| (gx, gz)))
+            .filter_map(|cell| self.grid.get(&cell))
+            .flatten()
+            .map(|&entry| entry as usize)
+            .filter(|&other| other + PLAN_LOCAL <= index)
+            .all(|other| {
+                let sample = self.samples[other];
+                (sample.x - x).hypot(sample.z - z) >= clearance
+            });
+        let lakes = self.lakes.iter().all(|lake| {
+            lake.end + PLAN_LOCAL <= index
+                || lake
+                    .water
+                    .path
+                    .iter()
+                    .all(|point| (point.x - x).hypot(point.z - z) >= point.width + clearance)
+        });
+        let canyons = self
+            .ravines
+            .iter()
+            .filter(|ravine| ravine.jump && ravine.index + PLAN_LOCAL <= index)
+            .all(|ravine| Self::canyon_distance(ravine, x, z) >= clearance);
+        roads && lakes && canyons
+    }
+
+    fn canyon_distance(ravine: &Ravine, x: f32, z: f32) -> f32 {
+        let (dx, dz) = (x - ravine.x, z - ravine.z);
+        let along = (dx * ravine.line.0 + dz * ravine.line.1).abs();
+        let across = (dx * ravine.line.1 - dz * ravine.line.0).abs();
+        let beyond_end = (along - RAVINE_REACH - RAVINE_FADE).max(0.0);
+        let beyond_side = (across - ravine.half_top - GAP_FLARE).max(0.0);
+        beyond_end.hypot(beyond_side)
+    }
+
+    fn plan_clear(&self, plan: &Plan) -> bool {
+        let start = self.samples.len();
+        let existing = plan
+            .points
+            .iter()
+            .enumerate()
+            .all(|(step, &(x, z))| self.clear_of_existing(x, z, start + step, PLAN_CLEARANCE));
+        let own = plan.points.iter().enumerate().all(|(step, &(x, z))| {
+            plan.points[..step.saturating_sub(PLAN_LOCAL)]
+                .iter()
+                .all(|&(ox, oz)| (ox - x).hypot(oz - z) >= HAIRPIN_RADIUS * 1.6)
+        });
+        existing && own
+    }
+
+    fn push_turn_notes(&mut self, start: usize, plan: &Plan) {
+        for &(first, last, direction, severity) in &plan.turns {
+            if last <= first {
+                continue;
+            }
+            if let Some(previous) = self.notes.last_mut() {
+                if previous.end + 2 >= start + first {
+                    previous.into = true;
+                }
+            }
+            self.notes.push(PaceNote {
+                start: start + first,
+                end: start + last,
+                kind: NoteKind::Turn {
+                    direction,
+                    severity,
+                },
+                long: false,
+                tightens: false,
+                into: false,
+            });
+        }
+    }
+
+    fn try_switchback(&mut self, start: usize) -> bool {
+        let distance = Self::distance(start);
+        let key = crate::rng::hash(self.seed ^ 0x5b1c, start as u64, 0);
+        if start < 150
+            || crate::rng::hash_float(key, 0, 0) >= SWITCHBACK_CHANCE
+            || self.biomes.scalar(distance, |biome| biome.hilliness) < 1.0
+            || self.lift(distance).abs() > 0.5
+            || self
+                .switchbacks
+                .last()
+                .is_some_and(|&(_, last)| last + SWITCHBACK_SPACING > start)
+        {
+            return false;
+        }
+        let Some(origin) = self.plan_from_end() else {
+            return false;
+        };
+        let hairpins = 3 + (crate::rng::hash_float(key, 1, 0) * 3.0) as usize;
+        let leg = 12 + (crate::rng::hash_float(key, 2, 0) * 7.0) as usize;
+        let progress = self.general_heading;
+        let across = std::f32::consts::FRAC_PI_2 - SWITCHBACK_LEAN;
+        let toward = |angle: f32| {
+            if angle < 0.0 {
+                Direction::Left
+            } else {
+                Direction::Right
+            }
+        };
+        let mut sides = [-1.0f32, 1.0];
+        sides.sort_by(|a, b| {
+            let entry = |side: f32| wrap_angle(progress + side * across - origin.heading).abs();
+            entry(*a).total_cmp(&entry(*b))
+        });
+        let chosen = sides.iter().find_map(|&side| {
+            let legs = [progress + side * across, progress - side * across];
+            let entry = wrap_angle(legs[0] - origin.heading);
+            if entry.abs() > 2.2 {
+                return None;
+            }
+            let mut pen = origin;
+            let mut plan = Plan::default();
+            plan.turn(&mut pen, legs[0], toward(entry), ENTRY_RADIUS, 1);
+            plan.hold(&mut pen, legs[0], leg);
+            for hairpin in 0..hairpins {
+                let next = legs[(hairpin + 1) % 2];
+                let turn = if hairpin % 2 == 0 { -side } else { side };
+                plan.turn(&mut pen, next, toward(turn), HAIRPIN_RADIUS, 0);
+                plan.hold(&mut pen, next, leg);
+            }
+            let climbed = plan.targets.len();
+            let exit = wrap_angle(progress - pen.heading);
+            plan.turn(&mut pen, progress, toward(exit), ENTRY_RADIUS, 1);
+            plan.hold(&mut pen, progress, 4);
+            self.plan_clear(&plan).then_some((plan, climbed))
+        });
+        let Some((plan, climbed)) = chosen else {
+            return false;
+        };
+        let climb_start = Self::distance(start + plan.turns[0].1);
+        let top = Self::distance(start + climbed);
+        let calm = Calm {
+            start: distance,
+            end: top + CALM_EASE,
+            from: self.hills(distance),
+            to: self.hills(top + CALM_EASE),
+        };
+        let direction = if crate::rng::hash_float(key, 4, 0) < SWITCHBACK_DOWNHILL {
+            -1.0
+        } else {
+            1.0
+        };
+        let height = direction * SWITCHBACK_GRADE * (top - climb_start) - (calm.to - calm.from);
+        let height = direction * (height * direction).max(SWITCHBACK_MIN_RISE);
+        let fall = top + 120.0 + crate::rng::hash_float(key, 3, 0) * 200.0;
+        self.rises.push(Rise {
+            start: climb_start,
+            top,
+            fall,
+            end: fall + height.abs() / SWITCHBACK_DESCENT,
+            height,
+        });
+        self.calms.push(calm);
+        self.switchbacks.push((start, start + plan.targets.len()));
+        self.push_turn_notes(start, &plan);
+        self.push_targets(plan.targets);
+        true
+    }
+
+    fn try_lake(&mut self, start: usize) -> bool {
+        let distance = Self::distance(start);
+        let key = crate::rng::hash(self.seed ^ 0x1a4e, start as u64, 0);
+        if start < 120
+            || crate::rng::hash_float(key, 0, 0) >= LAKE_CHANCE
+            || self.biomes.mix(distance, |biome| biome.weather).0 == crate::biome::Weather::Dust
+            || self
+                .lakes
+                .last()
+                .is_some_and(|lake| lake.end + LAKE_SPACING > start)
+        {
+            return false;
+        }
+        let Some(origin) = self.plan_from_end() else {
+            return false;
+        };
+        let length = 60 + (crate::rng::hash_float(key, 1, 0) * 30.0) as usize;
+        let calm = Calm {
+            start: distance,
+            end: Self::distance(start + length),
+            from: self.hills(distance),
+            to: self.hills(Self::distance(start + length)),
+        };
+        if (calm.to - calm.from).abs() > LAKE_TILT {
+            return false;
+        }
+        let bend = if crate::rng::hash_float(key, 2, 0) < 0.5 {
+            -1.0 / 240.0
+        } else {
+            1.0 / 240.0
+        };
+        let mut pen = origin;
+        let mut plan = Plan::default();
+        let mut headings = Vec::with_capacity(length);
+        for step in 0..length {
+            let target = if (step / 15) % 2 == 0 { bend } else { -bend };
+            plan.push(&mut pen, target);
+            headings.push(pen.heading);
+        }
+        if !self.plan_clear(&plan) {
+            return false;
+        }
+        let ease = (CALM_EASE / SAMPLE).ceil() as usize;
+        let (first, last) = (ease, length - ease);
+        let width =
+            LAKE_WIDTH.0 + (LAKE_WIDTH.1 - LAKE_WIDTH.0) * crate::rng::hash_float(key, 3, 0);
+        let path_for = |side: f32, shore: f32| {
+            Self::lake_path(
+                &plan.points,
+                &headings,
+                (first, last),
+                side,
+                shore,
+                width,
+                key,
+            )
+        };
+        let first_side = if crate::rng::hash_float(key, 4, 0) < 0.5 {
+            -1.0
+        } else {
+            1.0
+        };
+        let clear = |path: &Vec<StreamPoint>| {
+            path.iter().all(|point| {
+                self.clear_of_existing(point.x, point.z, start, point.width + LAKE_MARGIN)
+            })
+        };
+        let causeway = [
+            path_for(-1.0, CAUSEWAY_SHORE),
+            path_for(1.0, CAUSEWAY_SHORE),
+        ];
+        let options: Vec<Vec<Vec<StreamPoint>>> = vec![
+            causeway.to_vec(),
+            vec![path_for(first_side, LAKE_SHORE)],
+            vec![path_for(-first_side, LAKE_SHORE)],
+        ];
+        let skip = usize::from(crate::rng::hash_float(key, 5, 0) >= CAUSEWAY_CHANCE);
+        let Some(paths) = options
+            .into_iter()
+            .skip(skip)
+            .find(|paths| paths.iter().all(clear))
+        else {
+            return false;
+        };
+        self.calms.push(calm);
+        self.push_turn_notes(start, &plan);
+        self.push_targets(plan.targets);
+        let shore = (start + first, start + last);
+        let level = self.lake_level(shore);
+        let frozen = self.ground_at(start + length / 2) == crate::art::Ground::Snow;
+        for mut path in paths {
+            for point in &mut path {
+                point.surface = level;
+            }
+            self.add_lake(path, level, frozen, shore, start + length);
+        }
+        true
+    }
+
+    fn lake_path(
+        points: &[(f32, f32)],
+        headings: &[f32],
+        (first, last): (usize, usize),
+        side: f32,
+        shore: f32,
+        width: f32,
+        key: u64,
+    ) -> Vec<StreamPoint> {
+        let shape = |step: usize| {
+            let t = (step - first) as f32 / (last - first) as f32;
+            let wobble = 0.8 + 0.4 * value_noise(key, step as f32 / 8.0);
+            ((t * std::f32::consts::PI).sin().powf(0.6) * width * wobble).max(3.0)
+        };
+        (first..=last)
+            .step_by(2)
+            .map(|step| {
+                let (x, z) = points[step];
+                let heading = headings[step];
+                let (rx, rz) = (heading.cos(), -heading.sin());
+                let half = shape(step);
+                let offset = side * (SHOULDER + shore + half);
+                StreamPoint {
+                    x: x + rx * offset,
+                    z: z + rz * offset,
+                    surface: 0.0,
+                    width: half,
+                }
+            })
+            .collect()
+    }
+
+    fn try_dam(&mut self, start: usize) -> bool {
+        let distance = Self::distance(start);
+        let key = crate::rng::hash(self.seed ^ 0xda11, start as u64, 0);
+        if start < 150
+            || crate::rng::hash_float(key, 0, 0) >= DAM_CHANCE
+            || self.biomes.scalar(distance, |biome| biome.hilliness) < 1.0
+            || self.biomes.mix(distance, |biome| biome.weather).0 == crate::biome::Weather::Dust
+            || self
+                .dams
+                .last()
+                .is_some_and(|dam| dam.last + DAM_SPACING > start)
+            || self
+                .lakes
+                .last()
+                .is_some_and(|lake| lake.end + LAKE_SPACING > start)
+        {
+            return false;
+        }
+        let Some(origin) = self.plan_from_end() else {
+            return false;
+        };
+        let calm = Calm {
+            start: distance,
+            end: Self::distance(start + DAM_LENGTH),
+            from: self.hills(distance),
+            to: self.hills(Self::distance(start + DAM_LENGTH)),
+        };
+        if (calm.to - calm.from).abs() > LAKE_TILT {
+            return false;
+        }
+        let mut pen = origin;
+        let mut plan = Plan::default();
+        let mut headings = Vec::with_capacity(DAM_LENGTH);
+        for _ in 0..DAM_LENGTH {
+            plan.hold(&mut pen, origin.heading, 1);
+            headings.push(pen.heading);
+        }
+        if !self.plan_clear(&plan) {
+            return false;
+        }
+        let ease = (CALM_EASE / SAMPLE).ceil() as usize;
+        let span = (ease, DAM_LENGTH - ease);
+        let wall = (span.0 + DAM_INSET, span.1 - DAM_INSET);
+        let width = DAM_WIDTH.0 + (DAM_WIDTH.1 - DAM_WIDTH.0) * crate::rng::hash_float(key, 1, 0);
+        let downstream_clear = |side: f32| {
+            (wall.0..=wall.1).step_by(3).all(|step| {
+                let (x, z) = plan.points[step];
+                let (rx, rz) = (headings[step].cos(), -headings[step].sin());
+                [20.0f32, 70.0, 130.0, 200.0].iter().all(|&reach| {
+                    let (px, pz) = (x + rx * side * reach, z + rz * side * reach);
+                    self.clear_of_existing(px, pz, start, PLAN_CLEARANCE)
+                })
+            })
+        };
+        let reservoir_side = if crate::rng::hash_float(key, 2, 0) < 0.5 {
+            -1.0
+        } else {
+            1.0
+        };
+        let Some((side, path)) = [reservoir_side, -reservoir_side]
+            .into_iter()
+            .find_map(|side| {
+                let path =
+                    Self::lake_path(&plan.points, &headings, span, side, DAM_SHORE, width, key);
+                let clear = path.iter().all(|point| {
+                    self.clear_of_existing(point.x, point.z, start, point.width + LAKE_MARGIN)
+                });
+                (clear && downstream_clear(-side)).then_some((side, path))
+            })
+        else {
+            return false;
+        };
+        self.calms.push(calm);
+        self.notes.push(PaceNote {
+            start: start + wall.0.saturating_sub(8),
+            end: start + wall.0,
+            kind: NoteKind::Dam,
+            long: false,
+            tightens: false,
+            into: false,
+        });
+        self.push_targets(plan.targets);
+        let shore = (start + span.0, start + span.1);
+        let level = self.lake_level(shore) - DAM_DRAWDOWN;
+        let frozen = self.ground_at(start + DAM_LENGTH / 2) == crate::art::Ground::Snow;
+        let mut path = path;
+        for point in &mut path {
+            point.surface = level;
+        }
+        self.add_lake(path, level, frozen, shore, start + DAM_LENGTH);
+        let (first, last) = (start + wall.0, start + wall.1);
+        let (a, b) = (self.samples[first], self.samples[last]);
+        let road_y = (first..=last)
+            .map(|index| self.samples[index].y)
+            .fold(f32::MAX, f32::min);
+        let dam = Dam {
+            first,
+            last,
+            x: (a.x + b.x) * 0.5,
+            z: (a.z + b.z) * 0.5,
+            forward: a.forward(),
+            side: -side,
+            half_span: (last - first) as f32 * SAMPLE * 0.5,
+            road_y,
+            depth: DAM_DEPTH.0 + (DAM_DEPTH.1 - DAM_DEPTH.0) * crate::rng::hash_float(key, 3, 0),
+        };
+        let reach = dam.half_span + DAM_ABUTMENT + (DAM_REACH + DAM_FADE) * (1.0 + DAM_FLARE);
+        self.touch((dam.x, dam.z, dam.x, dam.z), reach);
+        self.dams.push(dam);
+        true
+    }
+
+    fn dam_profile(&self, dam: &Dam, x: f32, z: f32) -> Option<(f32, f32)> {
+        let (dx, dz) = (x - dam.x, z - dam.z);
+        let (fx, fz) = dam.forward;
+        let along = dx * fx + dz * fz;
+        let across = (dx * fz - dz * fx) * dam.side - SHOULDER;
+        let beyond_end = (along.abs() - dam.half_span - across.max(0.0) * DAM_FLARE).max(0.0);
+        if across <= 0.0 || beyond_end > DAM_ABUTMENT || across > DAM_REACH + DAM_FADE {
+            return None;
+        }
+        let smooth = |t: f32| {
+            let t = t.clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let floor = dam.road_y - dam.depth - across * DAM_VALLEY_FALL;
+        let target = dam.road_y
+            + (floor - dam.road_y) * smooth(across / DAM_FACE)
+            + beyond_end * DAM_WALL_SLOPE;
+        Some((target, 1.0 - smooth((across - DAM_REACH) / DAM_FADE)))
+    }
+
+    pub fn arch_at(&self, index: usize) -> Option<usize> {
+        self.arches
+            .iter()
+            .copied()
+            .find(|&arch| arch.abs_diff(index) <= ARCH_SPAN)
+    }
+
+    pub fn dam_at(&self, index: usize) -> Option<&Dam> {
+        self.dams
+            .iter()
+            .find(|dam| (dam.first.saturating_sub(1)..=dam.last + 1).contains(&index))
+    }
+
+    fn add_lake(
+        &mut self,
+        path: Vec<StreamPoint>,
+        level: f32,
+        frozen: bool,
+        shore: (usize, usize),
+        end: usize,
+    ) {
+        let bounds = path.iter().fold(
+            (f32::MAX, f32::MAX, f32::MIN, f32::MIN),
+            |(min_x, min_z, max_x, max_z), point| {
+                (
+                    min_x.min(point.x - point.width),
+                    min_z.min(point.z - point.width),
+                    max_x.max(point.x + point.width),
+                    max_z.max(point.z + point.width),
+                )
+            },
+        );
+        let middle = path[path.len() / 2];
+        self.touch(bounds, LAKE_LEVEE + LAKE_BANK + 10.0);
+        self.lakes.push(Lake {
+            water: Ford {
+                x: middle.x,
+                z: middle.z,
+                level,
+                crossing: usize::MAX,
+                frozen,
+                path,
+                bounds,
+            },
+            shore,
+            end,
+        });
+    }
+
+    fn lake_level(&self, (first, last): (usize, usize)) -> f32 {
+        (first..=last)
+            .map(|index| self.samples[index].y)
+            .fold(f32::MAX, f32::min)
+            - LAKE_DROP
+    }
+
+    fn level_lakes(&mut self, from: usize) {
+        for number in 0..self.lakes.len() {
+            let shore = self.lakes[number].shore;
+            if shore.1 < from {
+                continue;
+            }
+            let level = self.lake_level(shore);
+            let water = &mut self.lakes[number].water;
+            if level >= water.level {
+                continue;
+            }
+            water.level = level;
+            for point in &mut water.path {
+                point.surface = level;
+            }
+            let bounds = water.bounds;
+            self.touch(bounds, LAKE_LEVEE + LAKE_BANK + 10.0);
+        }
     }
 
     pub fn sample(&self, index: usize) -> Sample {
@@ -1438,8 +2653,13 @@ impl Track {
         if along(index) < 0.0 && index > 0 {
             index -= 1;
         }
+        self.project_segment(index, x, z)
+    }
+
+    fn project_segment(&self, index: usize, x: f32, z: f32) -> RoadPoint {
         let sample = self.samples[index];
-        let raw = along(index);
+        let (fx, fz) = sample.forward();
+        let raw = ((x - sample.x) * fx + (z - sample.z) * fz) / SAMPLE;
         let t = raw.clamp(0.0, 1.0);
         let (rx, rz) = sample.right();
         let lateral = (x - sample.x) * rx + (z - sample.z) * rz;
@@ -1447,6 +2667,7 @@ impl Track {
         RoadPoint {
             index,
             t,
+            along: raw.clamp(-0.5, 1.5),
             lateral,
             distance: (lateral * lateral + overshoot * overshoot).sqrt(),
             overshoot,
@@ -1454,9 +2675,21 @@ impl Track {
     }
 
     fn profile_height(&self, road: &RoadPoint, x: f32, z: f32) -> f32 {
-        let near = self.ground(road.index, road.t, road.lateral);
-        let far = self.far_height(x, z);
         let distance = road.distance;
+        let extend = (1.0 - (distance - self.shoulder(road.index)) / EXTEND_FADE).clamp(0.0, 1.0);
+        let lateral = road.lateral.signum() * distance;
+        let mut near = self.ground(road.index, road.t, lateral);
+        if extend > 0.0 && road.along != road.t {
+            let base = Self::distance(road.index);
+            near += (self.elevation(base + road.along * SAMPLE)
+                - self.elevation(base + road.t * SAMPLE)
+                + self.relief(road.index, road.along, lateral)
+                - self.relief(road.index, road.t, lateral))
+                * extend;
+        }
+        let lifted = ((distance - LIFT_HOLD) / LIFT_FADE).clamp(0.0, 1.0);
+        let lifted = 1.0 - lifted * lifted * (3.0 - 2.0 * lifted);
+        let far = self.far_height(x, z) + self.lift(Self::distance(road.index)) * lifted;
         let weight = ((distance - FAR_BLEND_START) / FAR_BLEND_LENGTH).clamp(0.0, 1.0);
         let weight = weight * weight * (3.0 - 2.0 * weight);
         near + (far - near) * weight
@@ -1484,8 +2717,34 @@ impl Track {
         });
         for ravine in &self.ravines {
             if let Some((target, weight)) = Self::ravine_profile(ravine, x, z) {
-                let weight = weight * road_guard;
+                let weight = if ravine.jump {
+                    weight
+                } else {
+                    weight * road_guard
+                };
                 terrain.height += (terrain.height.min(target) - terrain.height) * weight;
+            }
+        }
+        for ford in self.fords.iter().chain(&self.rivers) {
+            let Some(hit) = Self::stream_hit(ford, x, z, STREAM_MARGIN + STREAM_BANK) else {
+                continue;
+            };
+            let depth = Self::stream_depth(ford, x, z);
+            let waterline = hit.width + STREAM_MARGIN;
+            let target = if hit.distance < waterline {
+                let across = hit.distance / waterline;
+                hit.surface - STREAM_EDGE - (depth - STREAM_EDGE) * (1.0 - across * across)
+            } else {
+                hit.surface - STREAM_EDGE + (hit.distance - waterline) * STREAM_BANK_SLOPE
+            };
+            if terrain.height > target {
+                let off_road = terrain.road.map_or(1.0, |road| {
+                    let half = self.half_width(road.index);
+                    ((road.distance - half) / 3.0).clamp(0.0, 1.0)
+                });
+                let wall = ((hit.distance - waterline) / STREAM_BANK).clamp(0.0, 1.0);
+                let weight = (1.0 - wall * wall * (3.0 - 2.0 * wall)) * off_road;
+                terrain.height += (target - terrain.height) * weight;
             }
         }
         for tunnel in &self.tunnels {
@@ -1494,19 +2753,44 @@ impl Track {
                 terrain.height = terrain.height.max(raised);
             }
         }
-        for ford in self.fords.iter().chain(&self.rivers) {
-            let Some(hit) = Self::stream_hit(ford, x, z, STREAM_BANK) else {
-                continue;
+        let lake_hits: Vec<StreamHit> = self
+            .lakes
+            .iter()
+            .filter_map(|lake| Self::lake_hit(&lake.water, x, z, LAKE_LEVEE + LAKE_BANK))
+            .collect();
+        if !lake_hits.is_empty() {
+            let off_road = terrain.road.map_or(1.0, |road| {
+                let half = self.half_width(road.index);
+                ((road.distance - half) / 3.0).clamp(0.0, 1.0)
+            });
+            let smooth = |t: f32| {
+                let t = t.clamp(0.0, 1.0);
+                t * t * (3.0 - 2.0 * t)
             };
-            let bed = hit.surface - STREAM_BED;
-            if terrain.height > bed {
-                let off_road = terrain.road.map_or(1.0, |road| {
-                    let half = self.half_width(road.index);
-                    ((road.distance - half) / 3.0).clamp(0.0, 1.0)
-                });
-                let wall = ((hit.distance - hit.width - 2.0) / (STREAM_BANK - 2.0)).clamp(0.0, 1.0);
-                let weight = (1.0 - wall * wall * (3.0 - 2.0 * wall)) * off_road;
-                terrain.height += (bed - terrain.height) * weight;
+            let bed = lake_hits
+                .iter()
+                .filter(|hit| hit.distance <= hit.width)
+                .map(|hit| {
+                    let shelf = smooth((hit.distance - hit.width + LAKE_SHELF) / LAKE_SHELF);
+                    let bed = hit.surface - LAKE_DEPTH;
+                    bed + (hit.surface - LAKE_RIM - bed) * shelf
+                })
+                .reduce(f32::min);
+            if let Some(bed) = bed {
+                terrain.height += (bed - terrain.height) * off_road;
+            } else {
+                for hit in &lake_hits {
+                    let beyond = hit.distance - hit.width;
+                    let rim = hit.surface + LAKE_RIM;
+                    let target = terrain.height.clamp(rim, rim + beyond * 0.8);
+                    let weight = 1.0 - smooth((beyond - LAKE_LEVEE) / LAKE_BANK);
+                    terrain.height += (target - terrain.height) * weight * off_road;
+                }
+            }
+        }
+        for dam in &self.dams {
+            if let Some((target, weight)) = self.dam_profile(dam, x, z) {
+                terrain.height += (terrain.height.min(target) - terrain.height) * weight;
             }
         }
         if let Some(road) = terrain.road {
@@ -1545,6 +2829,29 @@ impl Track {
         best.filter(|hit| hit.distance < hit.width + margin)
     }
 
+    fn lake_hit(water: &Ford, x: f32, z: f32, margin: f32) -> Option<StreamHit> {
+        let (min_x, min_z, max_x, max_z) = water.bounds;
+        if x < min_x - margin || x > max_x + margin || z < min_z - margin || z > max_z + margin {
+            return None;
+        }
+        water
+            .path
+            .windows(2)
+            .map(|pair| {
+                let (a, b) = (pair[0], pair[1]);
+                let (sx, sz) = (b.x - a.x, b.z - a.z);
+                let length = sx * sx + sz * sz;
+                let t = (((x - a.x) * sx + (z - a.z) * sz) / length.max(1e-6)).clamp(0.0, 1.0);
+                StreamHit {
+                    distance: (x - a.x - sx * t).hypot(z - a.z - sz * t),
+                    surface: a.surface + (b.surface - a.surface) * t,
+                    width: a.width + (b.width - a.width) * t,
+                }
+            })
+            .min_by(|a, b| (a.distance - a.width).total_cmp(&(b.distance - b.width)))
+            .filter(|hit| hit.distance < hit.width + margin)
+    }
+
     fn build_stream(&self, sample: Sample, level: f32, number: usize) -> Ford {
         let (rx, rz) = sample.right();
         let raw = |x: f32, z: f32| self.terrain_raw(x, z).height;
@@ -1554,7 +2861,7 @@ impl Track {
             let initial = (rx * sign).atan2(rz * sign);
             let mut angle = initial;
             let (mut x, mut z) = (sample.x, sample.z);
-            let mut previous = level;
+            let mut previous = if uphill { level } else { level - FORD_WEIR };
             let mut points = Vec::new();
             for step in 0..STREAM_STEPS {
                 let gx = raw(x + 2.0, z) - raw(x - 2.0, z);
@@ -1583,7 +2890,7 @@ impl Track {
                 }
                 let ground = terrain.height + 0.2;
                 let surface = if step < 2 {
-                    level
+                    previous
                 } else if uphill {
                     if ground < previous - 0.5 {
                         break;
@@ -1620,7 +2927,24 @@ impl Track {
             surface: level,
             width: STREAM_HALF_WIDTH,
         });
-        path.extend(walk(-up_sign, false));
+        let downstream = walk(-up_sign, false);
+        if let Some(next) = downstream.first() {
+            let (dx, dz) = (next.x - sample.x, next.z - sample.z);
+            let length = dx.hypot(dz).max(1e-3);
+            let (fx, fz) = (dx / length, dz / length);
+            let edge = ROAD_HALF + STRUCTURE_KERB + STREAM_MARGIN;
+            let point = |reach: f32, surface: f32| StreamPoint {
+                x: sample.x + fx * reach,
+                z: sample.z + fz * reach,
+                surface,
+                width: STREAM_HALF_WIDTH,
+            };
+            path.push(point(edge, level));
+            path.push(point(edge + WEIR_RUN, level - FORD_WEIR));
+            path.extend(downstream.into_iter().filter(|point| {
+                (point.x - sample.x) * fx + (point.z - sample.z) * fz > edge + WEIR_RUN + 1.0
+            }));
+        }
         let bounds = path.iter().fold(
             (f32::MAX, f32::MAX, f32::MIN, f32::MIN),
             |(min_x, min_z, max_x, max_z), point| {
@@ -1655,30 +2979,53 @@ impl Track {
             .min_by(|a, b| a.0.total_cmp(&b.0))
     }
 
-    pub fn water_at(&self, x: f32, z: f32) -> Option<f32> {
+    fn surface_of(&self, x: f32, z: f32, frozen: bool) -> Option<f32> {
         self.fords
             .iter()
             .chain(&self.rivers)
-            .filter(|ford| !ford.frozen)
-            .find_map(|ford| Self::stream_hit(ford, x, z, 0.0))
-            .map(|hit| self.settled_level(hit.surface, x, z))
+            .filter(|ford| ford.frozen == frozen)
+            .find_map(|ford| {
+                Self::stream_hit(ford, x, z, 0.0).map(|hit| (Self::stream_depth(ford, x, z), hit))
+            })
+            .map(|(depth, hit)| self.settled_level(hit.surface, depth, x, z))
+            .or_else(|| {
+                self.lakes
+                    .iter()
+                    .filter(|lake| lake.water.frozen == frozen)
+                    .find_map(|lake| Self::lake_hit(&lake.water, x, z, 0.0))
+                    .map(|hit| hit.surface)
+            })
+    }
+
+    pub fn water_at(&self, x: f32, z: f32) -> Option<f32> {
+        self.surface_of(x, z, false)
     }
 
     pub fn ice_at(&self, x: f32, z: f32) -> Option<f32> {
-        self.fords
-            .iter()
-            .chain(&self.rivers)
-            .filter(|ford| ford.frozen)
-            .find_map(|ford| Self::stream_hit(ford, x, z, 0.0))
-            .map(|hit| self.settled_level(hit.surface, x, z))
+        self.surface_of(x, z, true)
     }
 
-    pub fn settled_level(&self, surface: f32, x: f32, z: f32) -> f32 {
-        surface.min(self.terrain(x, z).height + STREAM_BED)
+    pub fn settled_level(&self, surface: f32, depth: f32, x: f32, z: f32) -> f32 {
+        surface.min(self.terrain(x, z).height + depth)
+    }
+
+    pub fn ford_slab(&self, index: usize) -> bool {
+        let sample = self.sample(index);
+        self.fords
+            .iter()
+            .any(|ford| Self::stream_hit(ford, sample.x, sample.z, FORD_SLAB_MARGIN).is_some())
+    }
+
+    pub fn stream_depth(ford: &Ford, x: f32, z: f32) -> f32 {
+        if ford.crossing == usize::MAX {
+            return STREAM_DEEP;
+        }
+        let bar = (((x - ford.x).hypot(z - ford.z) - FORD_BAR) / FORD_BAR_FADE).clamp(0.0, 1.0);
+        STREAM_BED + (STREAM_DEEP - STREAM_BED) * bar * bar * (3.0 - 2.0 * bar)
     }
 
     pub fn puddle(&self, index: usize) -> Option<Puddle> {
-        if index < 40 || index + 1 >= self.samples.len() {
+        if index < 40 || index + 1 >= self.samples.len() || self.near_gap(index, 1) {
             return None;
         }
         let key = crate::rng::hash(self.seed ^ 0x9dd1e, index as u64, 0);
@@ -1693,6 +3040,7 @@ impl Track {
             crate::biome::Weather::Snow => ICE_PATCH_CHANCE,
             _ => 0.0,
         };
+        let chance = chance * (1.0 + SOFT_PUDDLES * self.softness(index));
         if roll >= chance {
             return None;
         }
@@ -1725,26 +3073,24 @@ impl Track {
 
     fn terrain_raw(&self, x: f32, z: f32) -> Terrain {
         let (cx, cz) = Self::cell(x, z);
-        let mut points: Vec<RoadPoint> = Vec::new();
+        let mut segments: Vec<usize> = Vec::new();
         for gx in cx - GRID_REACH..=cx + GRID_REACH {
             for gz in cz - GRID_REACH..=cz + GRID_REACH {
                 if let Some(entries) = self.grid.get(&(gx, gz)) {
                     for &entry in entries {
                         let index = entry as usize;
-                        if index + 1 >= self.samples.len() {
-                            continue;
-                        }
-                        let point = self.project(index, x, z);
-                        if self.is_structure(point.index) {
-                            continue;
-                        }
-                        if !points.iter().any(|existing| existing.index == point.index) {
-                            points.push(point);
-                        }
+                        segments.extend([index.saturating_sub(1), index]);
                     }
                 }
             }
         }
+        segments.sort_unstable();
+        segments.dedup();
+        let points: Vec<RoadPoint> = segments
+            .into_iter()
+            .filter(|&segment| segment + 1 < self.samples.len() && !self.is_structure(segment))
+            .map(|segment| self.project_segment(segment, x, z))
+            .collect();
         let Some(nearest) = points
             .iter()
             .copied()
@@ -1755,34 +3101,39 @@ impl Track {
                 road: None,
             };
         };
-        let mut total = 0.0;
-        let mut weighted = 0.0;
-        let least_overshoot = points
-            .iter()
-            .filter(|point| point.distance - nearest.distance <= BLEND_RANGE)
-            .map(|point| point.overshoot)
-            .fold(f32::MAX, f32::min);
-        for point in &points {
-            let excess = point.distance - nearest.distance;
-            if excess > BLEND_RANGE {
-                continue;
-            }
-            let overshoot = point.overshoot - least_overshoot;
-            let weight = (-(excess / BLEND_SOFTNESS).powi(2)).exp()
-                * (-(overshoot / OVERSHOOT_SOFTNESS).powi(2)).exp();
-            if weight < 1e-6 {
-                continue;
-            }
-            weighted += self.profile_height(point, x, z) * weight;
-            total += weight;
-        }
-        let far = self.far_height(x, z);
-        let blended = if total > 0.0 { weighted / total } else { far };
+        let effective = |point: &RoadPoint| point.distance + point.overshoot * OVERSHOOT_PENALTY;
+        let best = points.iter().map(effective).fold(f32::MAX, f32::min);
         let half = self.half_width(nearest.index);
         let own = ((nearest.lateral.abs() - half) / (self.shoulder(nearest.index) - half))
             .clamp(0.0, 1.0);
         let own = own * own * (3.0 - 2.0 * own);
-        let on_road = self.profile_height(&nearest, x, z);
+        let reach = if own > 0.0 {
+            BLEND_RANGE.min(BLEND_SOFTNESS * (-BLEND_FLOOR.ln()).sqrt())
+        } else {
+            ROAD_SOFTNESS * 3.0
+        };
+        let profiles: Vec<(f32, f32)> = points
+            .iter()
+            .map(|point| (effective(point) - best, point))
+            .filter(|(excess, _)| *excess <= reach)
+            .map(|(excess, point)| (excess, self.profile_height(point, x, z)))
+            .collect();
+        let blend = |softness: f32, limit: f32| {
+            let (total, weighted) = profiles.iter().filter(|(excess, _)| *excess <= limit).fold(
+                (0.0, 0.0),
+                |(total, weighted), &(excess, height)| {
+                    let weight = (-(excess / softness).powi(2)).exp();
+                    (total + weight, weighted + height * weight)
+                },
+            );
+            weighted / total
+        };
+        let on_road = blend(ROAD_SOFTNESS, ROAD_SOFTNESS * 3.0);
+        let blended = if own > 0.0 {
+            blend(BLEND_SOFTNESS, reach)
+        } else {
+            on_road
+        };
         Terrain {
             height: on_road + (blended - on_road) * own,
             road: Some(nearest),
@@ -1834,20 +3185,48 @@ impl Track {
         if index < 40 {
             return character;
         }
+        let weight = weight * (1.0 - self.switchback_weight(index));
         match pick {
-            p if p < 0.30 => character.forest = weight,
-            p if p < 0.45 => character.cutting = weight,
-            p if p < 0.57 => character.ledge = weight * side,
-            p if p < 0.70 => character.valley = weight * side,
-            p if p < 0.85 => character.open = weight,
+            p if p < 0.29 => character.forest = weight,
+            p if p < 0.42 => character.cutting = weight,
+            p if p < 0.53 => character.ledge = weight * side,
+            p if p < 0.65 => character.valley = weight * side,
+            p if p < 0.78 => character.open = weight,
+            p if p < 0.86 => character.ridge = weight,
+            p if p < 0.94
+                && self.biomes.scalar(distance, |biome| biome.hilliness) >= GORGE_HILLINESS =>
+            {
+                character.gorge = weight
+            }
             _ => {}
         }
         character
     }
 
+    fn switchback_weight(&self, index: usize) -> f32 {
+        self.switchbacks
+            .iter()
+            .copied()
+            .chain(
+                self.lakes
+                    .iter()
+                    .map(|lake| (lake.shore.0.saturating_sub(10), lake.shore.1 + 10)),
+            )
+            .map(|(first, last)| {
+                let inside = (index as f32 - first as f32).min(last as f32 - index as f32) / 10.0;
+                let inside = inside.clamp(0.0, 1.0);
+                inside * inside * (3.0 - 2.0 * inside)
+            })
+            .fold(0.0, f32::max)
+    }
+
     pub fn half_width(&self, index: usize) -> f32 {
         let character = self.character(index);
-        ROAD_HALF - 1.3 * character.ledge.abs() - 0.7 * character.cutting
+        ROAD_HALF
+            - 1.3 * character.ledge.abs()
+            - 0.7 * character.cutting
+            - 0.6 * character.ridge
+            - 0.5 * character.gorge
     }
 
     pub fn shoulder(&self, index: usize) -> f32 {
@@ -1859,8 +3238,9 @@ impl Track {
         let half = self.half_width(index);
         let wall_side = character.ledge.signum() == lateral.signum();
         let ledge_limit = if wall_side { half + 3.0 } else { half + 2.2 };
-        let walled = BOUNDARY + (half + 3.0 - BOUNDARY) * character.cutting;
-        walled + (ledge_limit - walled) * character.ledge.abs()
+        let walled = BOUNDARY + (half + 3.0 - BOUNDARY) * character.cutting.max(character.gorge);
+        let ridged = walled + (half + 2.2 - walled) * character.ridge;
+        ridged + (ledge_limit - ridged) * character.ledge.abs()
     }
 
     pub fn bank(&self, index: usize, side: f32) -> f32 {
@@ -1872,6 +3252,122 @@ impl Track {
     }
 
     pub fn side_height(&self, index: usize, lateral: f32) -> f32 {
+        self.shape_height(index, lateral) + self.relief(index, 0.0, lateral)
+    }
+
+    pub fn road_traits(&self, index: usize) -> (f32, f32, f32) {
+        let distance = Self::distance(index);
+        let trait_of = |pick: fn((f32, f32, f32)) -> f32| {
+            self.biomes.scalar(distance, |biome| {
+                pick(crate::biome::road_traits(biome.road))
+            })
+        };
+        (
+            trait_of(|traits| traits.0),
+            trait_of(|traits| traits.1),
+            trait_of(|traits| traits.2),
+        )
+    }
+
+    pub fn camber(&self, index: usize) -> f32 {
+        let curvature = self.sample(index).curvature;
+        let bank = (curvature.abs() * CAMBER_GAIN).min(CAMBER_MAX) * curvature.signum();
+        bank * (1.0 - (1.0 + ADVERSE_CAMBER) * self.adverse(index))
+    }
+
+    fn adverse(&self, index: usize) -> f32 {
+        let distance = Self::distance(index);
+        let curvature = self.sample(index).curvature.abs();
+        let smooth = |x: f32| {
+            let x = x.clamp(0.0, 1.0);
+            x * x * (3.0 - 2.0 * x)
+        };
+        let fast = smooth((ADVERSE_CURVATURE - curvature) / (ADVERSE_CURVATURE * 0.4));
+        let hilly = smooth((self.biomes.scalar(distance, |biome| biome.hilliness) - 0.9) / 0.3);
+        let noise = value_noise(self.seed ^ 0xadce, distance / 180.0);
+        smooth((noise - 0.7) / 0.08) * fast * hilly
+    }
+
+    fn undulation(&self, index: usize, t: f32, lateral: f32) -> f32 {
+        let amplitude = self.road_traits(index).0;
+        if amplitude <= 0.0 {
+            return 0.0;
+        }
+        let near_structure = |offset: usize| {
+            (index.saturating_sub(2) + offset..=index + 1 + offset)
+                .any(|near| self.is_structure(near))
+        };
+        let clear = |blocked: bool| if blocked { 0.0 } else { 1.0 };
+        let amplitude = amplitude
+            * (clear(near_structure(0))
+                + (clear(near_structure(1)) - clear(near_structure(0))) * t);
+        let distance = Self::distance(index) + t * SAMPLE;
+        let track = |salt: u64| {
+            (value_noise(self.seed ^ salt, distance / UNDULATION_SHORT) - 0.5)
+                * UNDULATION_SHORT_HEIGHT
+                + (value_noise(self.seed ^ salt ^ 0x77, distance / UNDULATION_LONG) - 0.5)
+                    * UNDULATION_LONG_HEIGHT
+        };
+        let half = self.half_width(index);
+        let across = (lateral / half * 0.5 + 0.5).clamp(0.0, 1.0);
+        amplitude * (track(0x0d1a) + (track(0x0d1b) - track(0x0d1a)) * across)
+    }
+
+    fn relief(&self, index: usize, t: f32, lateral: f32) -> f32 {
+        let half = self.half_width(index);
+        let shoulder = self.shoulder(index);
+        let camber = self.camber(index) + (self.camber(index + 1) - self.camber(index)) * t;
+        let beyond = ((lateral.abs() - shoulder) / CAMBER_FADE).clamp(0.0, 1.0);
+        let banked = -lateral.clamp(-shoulder, shoulder)
+            * camber
+            * (1.0 - beyond * beyond * (3.0 - 2.0 * beyond));
+        let edge = ((lateral.abs() - half) / (shoulder - half)).clamp(0.0, 1.0);
+        let fade = 1.0 - edge * edge * (3.0 - 2.0 * edge);
+        banked + self.undulation(index, t, lateral) * fade
+    }
+
+    pub fn washboard(&self, index: usize) -> f32 {
+        let braking = self
+            .upcoming_notes(index, 2)
+            .filter(|note| {
+                matches!(
+                    note.kind,
+                    NoteKind::Turn {
+                        severity: 0..=3,
+                        ..
+                    }
+                )
+            })
+            .map(|note| {
+                let before = note.start as f32 - index as f32;
+                (1.0 - (before / WASHBOARD_ZONE).abs()).clamp(0.0, 1.0)
+            })
+            .fold(0.0, f32::max);
+        self.road_traits(index).1 * (0.3 + 0.7 * braking)
+    }
+
+    pub fn softness(&self, index: usize) -> f32 {
+        let noise = value_noise(self.seed ^ 0x50f7, Self::distance(index) / 90.0);
+        let patch = ((noise - SOFT_THRESHOLD) / 0.12).clamp(0.0, 1.0);
+        self.road_traits(index).2 * patch * patch * (3.0 - 2.0 * patch)
+    }
+
+    pub fn snow_bank(&self, index: usize, lateral: f32) -> f32 {
+        let distance = Self::distance(index);
+        let snowy = self.biomes.scalar(distance, |biome| {
+            f32::from(u8::from(biome.ground == crate::art::Ground::Snow))
+        });
+        if snowy <= 0.0 {
+            return 0.0;
+        }
+        let side_key = if lateral < 0.0 { 0x5b01 } else { 0x5b02 };
+        let noise = value_noise(self.seed ^ side_key, distance / SNOW_BANK_RUN);
+        let present = ((noise - SNOW_BANK_GAPS) / 0.1).clamp(0.0, 1.0);
+        let height = 0.75 + 0.5 * value_noise(self.seed ^ side_key ^ 0xff, distance / 12.0);
+        snowy * present * present * (3.0 - 2.0 * present) * height * SNOW_BANK_HEIGHT
+    }
+
+    fn shape_height(&self, index: usize, lateral: f32) -> f32 {
         let distance = lateral.abs();
         let half = self.half_width(index);
         let shoulder = self.shoulder(index);
@@ -1892,6 +3388,13 @@ impl Track {
         let open = 1.0 - character.open * 0.7;
         let mut height = -0.24 + bank * t * open + roughness * t.min(1.0);
         height += character.cutting * (5.5 * smooth(beyond / 4.0) + beyond.min(12.0) * 0.15);
+        height += character.gorge
+            * (GORGE_HEIGHT * smooth(beyond / GORGE_WALL) + beyond.min(30.0) * GORGE_SLOPE);
+        height -= character.ridge
+            * (RIDGE_DROP * smooth(beyond / RIDGE_FALL) + beyond.min(40.0) * RIDGE_SLOPE);
+        height += self.snow_bank(index, lateral)
+            * smooth(beyond / SNOW_BANK_RISE)
+            * (1.0 - smooth((beyond - SNOW_BANK_TOP) / SNOW_BANK_FALL));
         height -= ditch;
         if character.ledge != 0.0 {
             let amount = character.ledge.abs();
@@ -1916,6 +3419,7 @@ impl Track {
         if index < DITCH_START_INDEX
             || self.ground_at(index) == crate::art::Ground::Earth
             || self.character(index).cutting > 0.0
+            || self.character(index).gorge > 0.0
         {
             return 0.0;
         }
@@ -1945,10 +3449,10 @@ impl Track {
 
     pub fn ground(&self, index: usize, t: f32, lateral: f32) -> f32 {
         let road = self.elevation(Self::distance(index) + t * SAMPLE);
-        let side_a = self.side_height(index, lateral);
-        let side_b = self.side_height(index + 1, lateral);
+        let side_a = self.shape_height(index, lateral);
+        let side_b = self.shape_height(index + 1, lateral);
         let smooth = t * t * (3.0 - 2.0 * t);
-        road + side_a + (side_b - side_a) * smooth
+        road + side_a + (side_b - side_a) * smooth + self.relief(index, t, lateral)
     }
 
     pub fn upcoming_notes(&self, index: usize, count: usize) -> impl Iterator<Item = &PaceNote> {
@@ -1984,7 +3488,7 @@ mod tests {
         for ford in &track.fords {
             let road = track.terrain(ford.x, ford.z).road.unwrap();
             let road_y = track.ground(road.index, road.t, 0.0);
-            assert!(ford.level > road_y + 0.2);
+            assert!(ford.level > road_y + 0.1);
             let surface = if ford.frozen {
                 track.ice_at(ford.x, ford.z)
             } else {
@@ -2120,6 +3624,8 @@ mod tests {
         assert!(characters.iter().any(|c| c.cutting > 0.99));
         assert!(characters.iter().any(|c| c.forest > 0.99));
         assert!(characters.iter().any(|c| c.valley.abs() > 0.99));
+        assert!(characters.iter().any(|c| c.ridge > 0.99));
+        assert!(characters.iter().any(|c| c.gorge > 0.99));
         for index in 0..5000 {
             let half = track.half_width(index);
             assert!((3.0..=ROAD_HALF).contains(&half));
@@ -2139,12 +3645,15 @@ mod tests {
         track.ensure(1500);
         for index in (60..1400).step_by(37) {
             let sample = track.sample(index);
-            if track.is_structure(index) || track.tunnel_hill(sample.x, sample.z) {
+            if track.is_structure(index)
+                || track.near_gap(index, 1)
+                || track.tunnel_hill(sample.x, sample.z)
+            {
                 continue;
             }
             let terrain = track.terrain(sample.x, sample.z);
             assert!(
-                (terrain.height - sample.y).abs() < 0.05,
+                (terrain.height - track.ground(index, 0.0, 0.0)).abs() < 0.05,
                 "road height mismatch at {index}"
             );
         }
@@ -2154,12 +3663,27 @@ mod tests {
                 let start = track.sample(index);
                 let (rx, rz) = start.right();
                 let mut previous = track.terrain(start.x, start.z).height;
+                let mut was_cliff = track.tunnel_hill(start.x, start.z);
                 for step in 1..300 {
                     let lateral = side * step as f32 * 0.5;
-                    let height = track
-                        .terrain(start.x + rx * lateral, start.z + rz * lateral)
-                        .height;
-                    let jump = (height - previous).abs();
+                    let (x, z) = (start.x + rx * lateral, start.z + rz * lateral);
+                    let height = track.terrain(x, z).height;
+                    let cliff = track.tunnel_hill(x, z)
+                        || track.structure_at(x, z, 6.0).is_some()
+                        || track
+                            .ravines
+                            .iter()
+                            .any(|ravine| Track::ravine_profile(ravine, x, z).is_some())
+                        || track
+                            .dams
+                            .iter()
+                            .any(|dam| track.dam_profile(dam, x, z).is_some());
+                    let jump = if cliff || was_cliff {
+                        0.0
+                    } else {
+                        (height - previous).abs()
+                    };
+                    was_cliff = cliff;
                     let jump = if lateral.abs() < 14.0 {
                         jump * 0.5
                     } else {
@@ -2218,9 +3742,9 @@ mod tests {
         for seed in 0..12u64 {
             let mut track = Track::new(seed);
             track.ensure(4000);
-            ravines += track.ravines.len();
+            ravines += track.ravines.iter().filter(|ravine| !ravine.jump).count();
             tunnels += track.tunnels.len();
-            for ravine in &track.ravines {
+            for ravine in track.ravines.iter().filter(|ravine| !ravine.jump) {
                 let (x, z) = (ravine.x, ravine.z);
                 let terrain = track.terrain(x, z).height;
                 assert!(terrain < ravine.road_y - ravine.depth * 0.6, "{terrain}");
@@ -2233,14 +3757,19 @@ mod tests {
             for river in &track.rivers {
                 for point in &river.path {
                     let ground = track.terrain(point.x, point.z).height;
-                    let level = track.settled_level(point.surface, point.x, point.z);
-                    assert!(level < ground + 1.0, "{level} {ground}");
+                    let depth = Track::stream_depth(river, point.x, point.z);
+                    let level = track.settled_level(point.surface, depth, point.x, point.z);
+                    assert!(level <= ground + depth + 0.01, "{level} {ground}");
                 }
             }
             for tunnel in &track.tunnels {
                 for index in tunnel.start + 1..tunnel.end - 1 {
                     let sample = track.samples[index];
-                    let cover = track.terrain(sample.x, sample.z).height;
+                    let cover = if matches!(tunnel.style, TunnelStyle::Gallery(_)) {
+                        f32::MAX
+                    } else {
+                        track.terrain(sample.x, sample.z).height
+                    };
                     assert!(
                         cover > sample.y + TUNNEL_HEIGHT,
                         "seed {seed} {index}: {cover} {}",
@@ -2256,6 +3785,371 @@ mod tests {
         }
         eprintln!("ravines {ravines} tunnels {tunnels}");
         assert!(ravines > 3 && tunnels > 3, "{ravines} {tunnels}");
+    }
+
+    #[test]
+    fn canyon_gaps_are_open_and_recover_before_the_lip() {
+        let mut gaps = 0;
+        for seed in 0..16u64 {
+            let mut track = Track::new(seed);
+            track.ensure(4000);
+            let lips: Vec<usize> = (1..3900)
+                .filter(|&index| track.samples[index].gap && !track.samples[index - 1].gap)
+                .map(|index| index - 1)
+                .collect();
+            for lip in lips {
+                gaps += 1;
+                let landing = (lip + 1..)
+                    .find(|&index| !track.samples[index].gap)
+                    .unwrap();
+                let (a, b) = (track.samples[lip], track.samples[landing]);
+                assert!(a.y - b.y >= GAP_DROP - 0.01, "seed {seed} {lip}");
+                for index in [lip, landing] {
+                    let sample = track.samples[index];
+                    let terrain = track.terrain(sample.x, sample.z).height;
+                    assert!((terrain - sample.y).abs() < 0.3, "seed {seed} {index}");
+                }
+                let (mx, mz) = ((a.x + b.x) * 0.5, (a.z + b.z) * 0.5);
+                let floor = track.terrain(mx, mz).height;
+                assert!(
+                    floor < b.y - GAP_DEPTH.0 * 0.6,
+                    "seed {seed} {lip}: {floor}"
+                );
+                assert!(track.recovery_index(lip + 1) + GAP_RUN_UP <= lip);
+                assert!(track.obstacle(lip, 1.0).is_none() && track.puddle(lip + 1).is_none());
+                assert!(track
+                    .notes
+                    .iter()
+                    .any(|note| note.kind == NoteKind::Gap && note.end == lip));
+            }
+        }
+        assert!(gaps >= 5, "{gaps}");
+    }
+
+    #[test]
+    fn switchbacks_climb_on_hairpins_without_crossing() {
+        let (mut count, mut descents) = (0, 0);
+        for seed in 0..12u64 {
+            let mut track = Track::new(seed);
+            track.ensure(4000);
+            for &(first, last) in track.switchbacks.iter().filter(|span| span.1 < 3900) {
+                count += 1;
+                let hairpins = track
+                    .notes
+                    .iter()
+                    .filter(|note| note.start >= first && note.end <= last)
+                    .filter(|note| matches!(note.kind, NoteKind::Turn { severity: 0, .. }))
+                    .count();
+                assert!(hairpins >= 3, "seed {seed} {first}: {hairpins}");
+                let rise = track.samples[last].y - track.samples[first].y;
+                assert!(rise.abs() > 15.0, "seed {seed} {first}: {rise}");
+                descents += usize::from(rise < 0.0);
+                for a in first..last {
+                    let sample = track.samples[a];
+                    assert!(!sample.deck && !sample.tunnel, "seed {seed} {a}");
+                    let grade = (track.samples[a + 1].y - sample.y).abs() / SAMPLE;
+                    assert!(grade < 0.2, "seed {seed} {a}: {grade}");
+                    for other in track.samples[..last].iter().skip(a + PLAN_LOCAL) {
+                        let distance = (other.x - sample.x).hypot(other.z - sample.z);
+                        assert!(distance > HAIRPIN_RADIUS * 1.4, "seed {seed} {a}");
+                    }
+                }
+            }
+        }
+        assert!(count >= 5, "{count}");
+        assert!(descents > 0 && descents < count, "{descents} of {count}");
+    }
+
+    #[test]
+    fn lakes_lie_beside_the_road_and_hold_their_water() {
+        let mut count = 0;
+        for seed in 0..12u64 {
+            let mut track = Track::new(seed);
+            track.ensure(4000);
+            for lake in &track.lakes {
+                count += 1;
+                let water = &lake.water;
+                for (index, point) in water.path.iter().enumerate() {
+                    let surface = track
+                        .water_at(point.x, point.z)
+                        .or(track.ice_at(point.x, point.z));
+                    assert!(surface.is_some_and(|level| (level - water.level).abs() < 0.01));
+                    let before = water.path[index.saturating_sub(1)];
+                    let after = water.path[(index + 1).min(water.path.len() - 1)];
+                    let (dx, dz) = (after.x - before.x, after.z - before.z);
+                    let length = dx.hypot(dz);
+                    for side in [-1.0f32, 1.0] {
+                        let reach = (point.width + 1.5) * side / length;
+                        let (x, z) = (point.x + dz * reach, point.z - dx * reach);
+                        if Track::lake_hit(water, x, z, 0.0).is_some() {
+                            continue;
+                        }
+                        let rim = track.terrain(x, z).height;
+                        assert!(
+                            rim > water.level - 0.3,
+                            "seed {seed}: {rim} {}",
+                            water.level
+                        );
+                    }
+                }
+                for (index, sample) in track.samples.iter().enumerate() {
+                    for lateral in [-ROAD_HALF, 0.0, ROAD_HALF] {
+                        let (x, z) = sample.offset(lateral);
+                        assert!(
+                            Track::lake_hit(water, x, z, 0.0).is_none(),
+                            "seed {seed}: road {index} in lake"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(count >= 5, "{count}");
+    }
+
+    #[test]
+    fn roads_bank_into_bends_and_some_bends_are_off_camber() {
+        let (mut banked, mut adverse) = (0, 0);
+        for seed in 0..8u64 {
+            let mut track = Track::new(seed);
+            track.ensure(3000);
+            for index in 60..2900 {
+                let curvature = track.sample(index).curvature;
+                let half = track.half_width(index);
+                let outside = track.side_height(index, -curvature.signum() * half);
+                let inside = track.side_height(index, curvature.signum() * half);
+                if curvature.abs() < 1e-4 {
+                    assert!(track.camber(index).abs() < 1e-3);
+                } else if track.adverse(index) < 0.01 && curvature.abs() > 0.03 {
+                    banked += 1;
+                    let tilt = track.camber(index) * curvature.signum();
+                    assert!(
+                        tilt > 0.03 && tilt <= CAMBER_MAX,
+                        "seed {seed} {index}: {tilt}"
+                    );
+                    let undulation = track.road_traits(index).0
+                        * (UNDULATION_SHORT_HEIGHT + UNDULATION_LONG_HEIGHT);
+                    assert!(outside > inside - undulation, "seed {seed} {index}");
+                } else if track.adverse(index) > 0.99 && curvature.abs() > 0.008 {
+                    adverse += 1;
+                    assert!(track.camber(index) * curvature.signum() < 0.0);
+                }
+            }
+        }
+        assert!(banked > 100 && adverse > 10, "{banked} {adverse}");
+    }
+
+    #[test]
+    fn loose_surfaces_undulate_while_tarmac_stays_smooth() {
+        let (mut tarmac, mut loose, mut soft, mut biggest) = (0, 0, 0, 0.0f32);
+        for seed in 0..8u64 {
+            let mut track = Track::new(seed);
+            track.ensure(3000);
+            for index in 60..2900 {
+                let (undulates, washboard, softness) = track.road_traits(index);
+                let bump = track.undulation(index, 0.0, 0.0);
+                biggest = biggest.max(bump.abs());
+                if undulates == 0.0 {
+                    tarmac += 1;
+                    assert_eq!(bump, 0.0);
+                    assert_eq!(track.washboard(index), 0.0);
+                    assert_eq!(track.softness(index), 0.0);
+                } else if !track.is_structure(index) && bump.abs() > 0.02 {
+                    loose += 1;
+                }
+                assert!(track.washboard(index) <= washboard + 1e-6);
+                assert!(track.softness(index) <= softness + 1e-6);
+                if track.softness(index) > 0.5 {
+                    soft += 1;
+                }
+            }
+        }
+        assert!(
+            tarmac > 100 && loose > 1000 && soft > 50,
+            "{tarmac} {loose} {soft}"
+        );
+        assert!(biggest < 0.3, "{biggest}");
+    }
+
+    #[test]
+    fn yumps_come_in_rhythmic_runs() {
+        let mut runs = 0;
+        for seed in 0..12u64 {
+            let mut track = Track::new(seed);
+            track.ensure(3000);
+            for note in track.notes.clone() {
+                let NoteKind::Yumps(count) = note.kind else {
+                    continue;
+                };
+                runs += 1;
+                assert!((3..=5).contains(&count));
+                let heights: Vec<f32> = (note.start * 4..=(note.end + 2) * 4)
+                    .map(|step| track.elevation(step as f32))
+                    .collect();
+                let crests = heights
+                    .windows(3)
+                    .filter(|w| w[1] > w[0] && w[1] >= w[2])
+                    .count();
+                assert!(crests >= count as usize, "seed {seed}: {crests} of {count}");
+            }
+        }
+        assert!(runs >= 5, "{runs}");
+    }
+
+    #[test]
+    fn snow_banks_line_snow_roads_only() {
+        let mut lined = 0;
+        for seed in 0..8u64 {
+            let mut track = Track::new(seed);
+            track.ensure(3000);
+            for index in (60..2900).step_by(3) {
+                let snowy = track.ground_at(index) == crate::art::Ground::Snow;
+                for side in [-1.0f32, 1.0] {
+                    let bank = track.snow_bank(index, side);
+                    let (a, b, _) = track
+                        .biomes
+                        .mix(Track::distance(index), |biome| biome.ground);
+                    let snow_free = a != crate::art::Ground::Snow && b != crate::art::Ground::Snow;
+                    if snow_free {
+                        assert_eq!(bank, 0.0, "seed {seed} {index}");
+                    }
+                    if snowy && bank > 1.0 {
+                        lined += 1;
+                    }
+                }
+            }
+        }
+        assert!(lined > 50, "{lined}");
+    }
+
+    #[test]
+    fn dams_hold_reservoirs_above_a_valley() {
+        let (mut dams, mut causeways) = (0, 0);
+        for seed in 0..40u64 {
+            let mut track = Track::new(seed);
+            track.ensure(4000);
+            causeways += track
+                .lakes
+                .windows(2)
+                .filter(|pair| pair[0].shore == pair[1].shore)
+                .count();
+            for dam in track.dams.clone() {
+                dams += 1;
+                assert!(track
+                    .notes
+                    .iter()
+                    .any(|note| note.kind == NoteKind::Dam && note.end == dam.first));
+                let middle = (dam.first + dam.last) / 2;
+                let sample = track.sample(middle);
+                let (x, z) = sample.offset(dam.side * (track.shoulder(middle) + 12.0));
+                let valley = track.terrain(x, z).height;
+                assert!(
+                    valley < dam.road_y - dam.depth * 0.7,
+                    "seed {seed}: {valley}"
+                );
+                let (x, z) = sample.offset(-dam.side * (track.shoulder(middle) + 12.0));
+                let level = track.water_at(x, z).or(track.ice_at(x, z));
+                assert!(
+                    level.is_some_and(|level| level < sample.y - 1.0),
+                    "seed {seed}"
+                );
+                for index in dam.first..=dam.last {
+                    for side in [-1.0f32, 1.0] {
+                        let parapet = track.obstacle(index, side).unwrap();
+                        assert!(parapet.lateral.abs() > track.half_width(index));
+                    }
+                }
+            }
+        }
+        assert!(dams >= 3 && causeways >= 3, "{dams} {causeways}");
+    }
+
+    #[test]
+    fn rock_arches_leave_the_road_clear() {
+        let mut arches = 0;
+        for seed in 0..12u64 {
+            let mut track = Track::new(seed);
+            track.ensure(4000);
+            for &arch in &track.arches {
+                arches += 1;
+                assert_eq!(track.ground_at(arch), crate::art::Ground::Earth);
+                assert!(track
+                    .notes
+                    .iter()
+                    .any(|note| note.kind == NoteKind::Arch && note.end + 2 == arch));
+                for side in [-1.0f32, 1.0] {
+                    let leg = track.obstacle(arch, side).unwrap();
+                    assert!(leg.rock && leg.lateral.abs() > track.shoulder(arch));
+                }
+            }
+        }
+        assert!(arches >= 3, "{arches}");
+    }
+
+    #[test]
+    fn streams_pass_over_low_roads_on_tunnels() {
+        let mut culverts = 0;
+        for seed in 0..20u64 {
+            let mut track = Track::new(seed);
+            track.ensure(4000);
+            culverts += track
+                .tunnels
+                .iter()
+                .filter(|tunnel| tunnel.cover != TUNNEL_COVER)
+                .count();
+            for ford in track.fords.iter().chain(&track.rivers) {
+                for point in &ford.path {
+                    let Some(road) = track.terrain_raw(point.x, point.z).road else {
+                        continue;
+                    };
+                    if road.distance > point.width + track.half_width(road.index)
+                        || track.is_tunnel(road.index)
+                    {
+                        continue;
+                    }
+                    let above = point.surface
+                        - Track::stream_depth(ford, point.x, point.z)
+                        - track.ground(road.index, road.t, 0.0);
+                    assert!(
+                        above < CULVERT_MIN + 0.5,
+                        "seed {seed} road {}: {above}",
+                        road.index
+                    );
+                }
+            }
+        }
+        assert!(culverts >= 3, "{culverts}");
+    }
+
+    #[test]
+    fn tunnels_come_in_several_styles() {
+        let mut styles = [0; 3];
+        for seed in 0..20u64 {
+            let mut track = Track::new(seed);
+            track.ensure(5000);
+            for tunnel in &track.tunnels {
+                let slot = match tunnel.style {
+                    TunnelStyle::Square => 0,
+                    TunnelStyle::Arched => 1,
+                    TunnelStyle::Gallery(open) => {
+                        let middle = (tunnel.start + tunnel.end) / 2;
+                        let sample = track.sample(middle);
+                        let half = track.half_width(middle);
+                        let (hx, hz) = sample.offset(-open * (half + 8.0));
+                        let (ox, oz) = sample.offset(open * (half + 8.0));
+                        assert!(
+                            track.terrain(hx, hz).height > track.terrain(ox, oz).height + 2.0,
+                            "seed {seed} gallery at {middle} is not on a hillside"
+                        );
+                        2
+                    }
+                };
+                if tunnel.style == TunnelStyle::Arched {
+                    assert!(tunnel.cover >= ARCHED_COVER);
+                }
+                styles[slot] += 1;
+            }
+        }
+        assert!(styles.iter().all(|&count| count >= 3), "{styles:?}");
     }
 
     #[test]

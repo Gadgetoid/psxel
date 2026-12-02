@@ -23,6 +23,8 @@ const FAR_RADIUS: f32 = 256.0;
 const PROP_RADIUS: f32 = 210.0;
 const GROUND_BIAS: i32 = 200;
 const UNDER_ROAD: f32 = 0.15;
+const WATER_SHADE_DEPTH: f32 = 1.5;
+const WATER_TINT: [f32; 3] = [0.3, 0.42, 0.55];
 const SLOT_DEPTH: f32 = 0.3;
 const CACHE_LIMIT: usize = 120_000;
 const DETAIL: i32 = 4;
@@ -496,6 +498,17 @@ impl Landscape {
                             units(dz) as i16,
                         );
                         let uv = side_on.map_or((u, v), |uvs| uvs[index]);
+                        let color = if riverbed {
+                            track.water_at(qx + dx, qz + dz).map_or(color, |level| {
+                                let depth =
+                                    ((level - heights[index]) / WATER_SHADE_DEPTH).clamp(0.0, 1.0);
+                                let shaded =
+                                    [0, 1, 2].map(|c| (color[c] as f32 * WATER_TINT[c]) as u8);
+                                lerp_rgb(color, shaded, depth)
+                            })
+                        } else {
+                            color
+                        };
                         Point::new(local, lighting.lit_by_beam(color, qx + dx, qz + dz), uv)
                     };
                     let points = if heights[0] + heights[3] <= heights[1] + heights[2] {
@@ -514,7 +527,12 @@ impl Landscape {
                         ]
                     };
                     let surface = if textured {
-                        Surface::textured(image.texture)
+                        let faded = if windowed {
+                            band_image(&image, fog_band(fog_amount(centre_distance)))
+                        } else {
+                            image
+                        };
+                        Surface::textured(faded.texture)
                             .tinted(fog_tint_from(average, lighting.fog))
                     } else {
                         Surface::gouraud()
@@ -640,11 +658,7 @@ impl Landscape {
                 let Some((image, width, height)) = prop_sprite(art, atlas, prop, key) else {
                     continue;
                 };
-                let image = if image.texture.page.depth == psxel_vram::TextureDepth::Clut8 {
-                    band_image(&image, band)
-                } else {
-                    image.in_fog_band(band)
-                };
+                let image = band_image(&image, band);
                 billboard(
                     renderer,
                     &image,
