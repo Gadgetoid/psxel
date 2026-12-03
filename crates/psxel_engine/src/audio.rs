@@ -272,47 +272,279 @@ mod backend {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod backend {
+    use std::collections::HashMap;
+
     use super::{Sound, SoundId};
 
-    pub struct Backend;
+    const SEND: f32 = 0.35;
+    const FADE_OUT: f64 = 0.02;
+    const COMBS: [f32; 4] = [0.0297, 0.0371, 0.0411, 0.0437];
+    const ALLPASSES: [f32; 2] = [0.005, 0.0017];
+    const REVERB_SECONDS: f32 = 2.6;
+    const REVERB_DECAY: f32 = 6.0;
+
+    struct Smooth {
+        value: f32,
+        target: f32,
+        constant: f32,
+    }
+
+    impl Smooth {
+        fn new(value: f32) -> Self {
+            Self {
+                value,
+                target: value,
+                constant: 0.0,
+            }
+        }
+
+        fn aim(&mut self, target: f32, constant: f32) {
+            self.target = target;
+            self.constant = constant;
+        }
+
+        fn step(&mut self, dt: f32) -> f32 {
+            if self.constant <= 0.0 {
+                self.value = self.target;
+            } else {
+                self.value += (self.target - self.value) * (1.0 - (-dt / self.constant).exp());
+            }
+            self.value
+        }
+    }
+
+    struct Voice {
+        sound: SoundId,
+        position: f64,
+        looping: bool,
+        start: f64,
+        stop: Option<f64>,
+        gain: Smooth,
+        rate: Smooth,
+        pan: Smooth,
+        send: f32,
+    }
+
+    struct Reverb {
+        combs: Vec<(Vec<f32>, usize, f32)>,
+        allpasses: Vec<(Vec<f32>, usize)>,
+    }
+
+    impl Reverb {
+        fn new(rate: f32, stereo: usize) -> Self {
+            let spread = stereo as f32 * 0.0011;
+            let length = |seconds: f32| ((seconds + spread) * rate) as usize;
+            let combs = COMBS
+                .iter()
+                .map(|&delay| {
+                    let feedback = (-REVERB_DECAY * (delay + spread) / REVERB_SECONDS
+                        * std::f32::consts::LN_10
+                        / 2.0)
+                        .exp();
+                    (vec![0.0; length(delay)], 0, feedback.min(0.93))
+                })
+                .collect();
+            let allpasses = ALLPASSES
+                .iter()
+                .map(|&delay| (vec![0.0; length(delay).max(1)], 0))
+                .collect();
+            Self { combs, allpasses }
+        }
+
+        fn process(&mut self, input: f32) -> f32 {
+            let mut output = 0.0;
+            for (buffer, cursor, feedback) in &mut self.combs {
+                let delayed = buffer[*cursor];
+                buffer[*cursor] = input + delayed * *feedback;
+                *cursor = (*cursor + 1) % buffer.len();
+                output += delayed;
+            }
+            output *= 0.25;
+            for (buffer, cursor) in &mut self.allpasses {
+                let delayed = buffer[*cursor];
+                buffer[*cursor] = output + delayed * 0.5;
+                *cursor = (*cursor + 1) % buffer.len();
+                output = delayed - output * 0.5;
+            }
+            output
+        }
+    }
+
+    pub struct Backend {
+        rate: u32,
+        time: f64,
+        master: Smooth,
+        wet: Smooth,
+        loops: HashMap<usize, Voice>,
+        voices: Vec<Voice>,
+        reverb: [Reverb; 2],
+        output: Vec<f32>,
+    }
 
     impl Backend {
         pub fn new() -> Option<Self> {
             None
         }
 
+        pub fn offline(rate: u32) -> Self {
+            Self {
+                rate,
+                time: 0.0,
+                master: Smooth::new(1.0),
+                wet: Smooth::new(0.0),
+                loops: HashMap::new(),
+                voices: Vec::new(),
+                reverb: [Reverb::new(rate as f32, 0), Reverb::new(rate as f32, 1)],
+                output: Vec::new(),
+            }
+        }
+
         pub fn resume(&self) {}
 
         pub fn now(&self) -> f64 {
-            0.0
+            self.time
         }
 
-        pub fn set_reverb(&mut self, _level: f32) {}
+        pub fn set_reverb(&mut self, level: f32) {
+            self.wet.aim(level, 0.3);
+        }
+
+        fn voice(
+            &self,
+            id: SoundId,
+            volume: f32,
+            rate: f32,
+            looping: bool,
+            start: f64,
+            send: f32,
+        ) -> Voice {
+            Voice {
+                sound: id,
+                position: 0.0,
+                looping,
+                start,
+                stop: None,
+                gain: Smooth::new(volume),
+                rate: Smooth::new(rate.max(0.01)),
+                pan: Smooth::new(0.0),
+                send,
+            }
+        }
 
         pub fn play_at(
             &mut self,
             _sounds: &[Sound],
-            _id: SoundId,
-            _when: f64,
-            _volume: f32,
-            _send: f32,
+            id: SoundId,
+            when: f64,
+            volume: f32,
+            send: f32,
         ) {
+            let voice = self.voice(id, volume, 1.0, false, when, send);
+            self.voices.push(voice);
         }
 
         pub fn set_loop(
             &mut self,
             _sounds: &[Sound],
-            _channel: usize,
-            _id: SoundId,
-            _volume: f32,
-            _rate: f32,
-            _pan: f32,
+            channel: usize,
+            id: SoundId,
+            volume: f32,
+            rate: f32,
+            pan: f32,
         ) {
+            let restart = self
+                .loops
+                .get(&channel)
+                .is_none_or(|voice| voice.sound != id);
+            if restart {
+                if let Some(mut old) = self.loops.remove(&channel) {
+                    old.gain.aim(0.0, 0.02);
+                    old.stop = Some(self.time + FADE_OUT * 5.0);
+                    self.voices.push(old);
+                }
+                let mut voice = self.voice(id, 0.0, rate, true, self.time, SEND);
+                voice.pan = Smooth::new(pan.clamp(-1.0, 1.0));
+                self.loops.insert(channel, voice);
+            }
+            if let Some(voice) = self.loops.get_mut(&channel) {
+                voice.gain.aim(volume, 0.04);
+                voice.rate.aim(rate.max(0.01), 0.03);
+                voice.pan.aim(pan.clamp(-1.0, 1.0), 0.05);
+            }
         }
 
-        pub fn play(&mut self, _sounds: &[Sound], _id: SoundId, _volume: f32, _rate: f32) {}
+        pub fn play(&mut self, _sounds: &[Sound], id: SoundId, volume: f32, rate: f32) {
+            let voice = self.voice(id, volume, rate, false, self.time, SEND);
+            self.voices.push(voice);
+        }
 
-        pub fn set_master(&mut self, _volume: f32) {}
+        pub fn set_master(&mut self, volume: f32) {
+            self.master.aim(volume, 0.05);
+        }
+
+        pub fn render(&mut self, sounds: &[Sound], seconds: f64) {
+            let frames = ((self.time + seconds) * self.rate as f64).round() as usize
+                - (self.time * self.rate as f64).round() as usize;
+            let dt = 1.0 / self.rate as f32;
+            for _ in 0..frames {
+                let (mut left, mut right, mut send) = (0.0f32, 0.0f32, 0.0f32);
+                let now = self.time;
+                let mut mix = |voice: &mut Voice| -> bool {
+                    if now < voice.start {
+                        return true;
+                    }
+                    let Some(sound) = sounds.get(voice.sound) else {
+                        return false;
+                    };
+                    let length = sound.samples.len() as f64;
+                    if length == 0.0 {
+                        return false;
+                    }
+                    if voice.position >= length {
+                        if !voice.looping {
+                            return false;
+                        }
+                        voice.position %= length;
+                    }
+                    let index = voice.position as usize;
+                    let next = if index + 1 < sound.samples.len() {
+                        sound.samples[index + 1]
+                    } else if voice.looping {
+                        sound.samples[0]
+                    } else {
+                        0.0
+                    };
+                    let t = (voice.position - index as f64) as f32;
+                    let sample = sound.samples[index] + (next - sound.samples[index]) * t;
+                    let gain = voice.gain.step(dt);
+                    let pan = voice.pan.step(dt);
+                    let angle = (pan + 1.0) * std::f32::consts::FRAC_PI_4;
+                    let value = sample * gain;
+                    left += value * angle.cos() * std::f32::consts::SQRT_2;
+                    right += value * angle.sin() * std::f32::consts::SQRT_2;
+                    send += value * voice.send;
+                    voice.position +=
+                        voice.rate.step(dt) as f64 * sound.rate as f64 / self.rate as f64;
+                    voice.stop.is_none_or(|stop| now < stop)
+                };
+                for voice in self.loops.values_mut() {
+                    mix(voice);
+                }
+                self.voices.retain_mut(|voice| mix(voice));
+                let wet = self.wet.step(dt);
+                let master = self.master.step(dt);
+                let (echo_left, echo_right) =
+                    (self.reverb[0].process(send), self.reverb[1].process(send));
+                self.output.push(((left + echo_left * wet) * master).tanh());
+                self.output
+                    .push(((right + echo_right * wet) * master).tanh());
+                self.time += 1.0 / self.rate as f64;
+            }
+        }
+
+        pub fn take(&mut self) -> Vec<f32> {
+            std::mem::take(&mut self.output)
+        }
     }
 }
 
@@ -392,6 +624,25 @@ impl Audio {
     pub fn set_reverb(&mut self, level: f32) {
         if let Some(backend) = &mut self.backend {
             backend.set_reverb(level);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn offline(rate: u32) -> Self {
+        Self {
+            sounds: Vec::new(),
+            backend: Some(backend::Backend::offline(rate)),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn render(&mut self, seconds: f64) -> Vec<f32> {
+        match &mut self.backend {
+            Some(backend) => {
+                backend.render(&self.sounds, seconds);
+                backend.take()
+            }
+            None => Vec::new(),
         }
     }
 }

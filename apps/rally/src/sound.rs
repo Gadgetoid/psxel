@@ -88,6 +88,26 @@ pub struct Mix {
     pub jungle: f32,
     pub birds: f32,
     pub stream: (f32, f32),
+    pub listener: Listener,
+}
+
+#[derive(Clone, Copy)]
+pub struct Listener {
+    pub gain: f32,
+    pub pan: f32,
+    pub rate: f32,
+    pub calls: bool,
+}
+
+impl Default for Listener {
+    fn default() -> Self {
+        Self {
+            gain: 1.0,
+            pan: 0.0,
+            rate: 1.0,
+            calls: true,
+        }
+    }
 }
 
 struct Bank {
@@ -200,6 +220,11 @@ impl SoundSystem {
             audio.set_master(target);
         }
         let bank = self.bank.as_ref().unwrap();
+        let car = mix.listener;
+        let car_loop =
+            |audio: &mut Audio, channel: usize, sound: SoundId, volume: f32, rate: f32| {
+                audio.set_loop_panned(channel, sound, volume * car.gain, rate * car.rate, car.pan);
+            };
 
         let rpm = mix.rpm.clamp(ENGINE_RPMS[0] * 0.8, ENGINE_RPMS[5] * 1.1);
         let upper = ENGINE_RPMS
@@ -220,7 +245,8 @@ impl SoundSystem {
                 0.0
             };
             let volume = weight * load * mix.engine_volume * 0.55;
-            audio.set_loop(
+            car_loop(
+                audio,
                 ENGINE_CHANNEL + index,
                 sound,
                 volume,
@@ -242,7 +268,8 @@ impl SoundSystem {
         for (index, (surface, sound)) in bank.surfaces.iter().enumerate() {
             let active = grounded && road_surface == Some(*surface);
             let volume = if active { speed_level * 0.7 } else { 0.0 };
-            audio.set_loop(
+            car_loop(
+                audio,
                 SURFACE_CHANNEL + index,
                 *sound,
                 volume,
@@ -261,19 +288,22 @@ impl SoundSystem {
             slide
         };
         let tarmac = mix.ground == Some(Ground::Road) && mix.surface == Some(Surface::Tarmac);
-        audio.set_loop(
+        car_loop(
+            audio,
             SKID_LOOSE_CHANNEL,
             bank.skid_loose,
             if tarmac { 0.0 } else { slide * 0.6 },
             0.9 + speed_level * 0.3,
         );
-        audio.set_loop(
+        car_loop(
+            audio,
             SKID_TARMAC_CHANNEL,
             bank.skid_tarmac,
             if tarmac { slide * 0.45 } else { 0.0 },
             0.95 + slide * 0.1,
         );
-        audio.set_loop(
+        car_loop(
+            audio,
             WIND_CHANNEL,
             bank.wind,
             speed_level * speed_level * 0.5,
@@ -336,6 +366,11 @@ impl SoundSystem {
         self.scheduled.retain(|scheduled| scheduled.0 > 0);
         self.pending.extend(due);
         for (effect, volume, rate) in self.pending.drain(..) {
+            let (volume, rate) = match effect {
+                Effect::Call if !car.calls => continue,
+                Effect::Call | Effect::Thunder => (volume, rate),
+                _ => (volume * car.gain, rate * car.rate),
+            };
             let sound = match effect {
                 Effect::Thud => bank.thud,
                 Effect::Pop => bank.pop,

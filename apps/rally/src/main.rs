@@ -60,6 +60,15 @@ const STORM_FOG: f32 = 0.5;
 const RAIN_FOG: f32 = 0.15;
 const DUST_FOG: f32 = 0.45;
 const DUST_HAZE: f32 = 0.72;
+const AUTOPILOT_PACE: f32 = 0.9;
+const LINE_EASE: f32 = 0.75;
+const LINE_NARROW: usize = 3;
+const LINE_WIDE: usize = 12;
+const LINE_GAIN: f32 = 180.0;
+const LINE_MARGIN: f32 = 1.6;
+const FLICK_SAMPLES: usize = 4;
+const FLICK_TURN: f32 = 1.4;
+const FLICK_SPEED: f32 = 12.0;
 const CANOPY_AHEAD: usize = 8;
 const CANOPY_SUN: f32 = 0.6;
 const CANOPY_AMBIENT: f32 = 0.35;
@@ -134,6 +143,7 @@ struct Rally {
     frame_ms: f32,
     last_render: Option<web_time::Instant>,
     autopilot: bool,
+    listener: sound::Listener,
     mode: Mode,
     clock: f32,
     pad_info: String,
@@ -240,6 +250,7 @@ impl Rally {
             frame_ms: 16.7,
             last_render: None,
             autopilot: false,
+            listener: sound::Listener::default(),
             mode: Mode::RaceTheClock,
             clock: 0.12,
             pad_info: String::new(),
@@ -296,8 +307,10 @@ impl Rally {
             .1
             .map(|road| road.index)
             .unwrap_or(car.index);
-        let target = self.track.sample(anchor + look as usize + 1);
-        let (dx, dz) = (target.x - car.x, target.z - car.z);
+        let ahead = anchor + look as usize + 1;
+        let target = self.track.sample(ahead);
+        let (tx, tz) = target.offset(self.racing_line(ahead));
+        let (dx, dz) = (tx - car.x, tz - car.z);
         let mut error = dx.atan2(dz) - car.heading;
         while error > std::f32::consts::PI {
             error -= std::f32::consts::TAU;
@@ -310,7 +323,7 @@ impl Rally {
         let curvature = horizon
             .map(|index| self.track.sample(index).curvature.abs())
             .fold(0.004, f32::max);
-        let safe_speed = ((grip * 28.0 + 3.0) / curvature).sqrt() * 0.76;
+        let safe_speed = ((grip * 28.0 + 3.0) / (curvature * LINE_EASE)).sqrt() * AUTOPILOT_PACE;
         let notes: Vec<&PaceNote> = self.track.upcoming_notes(anchor, 5).collect();
         let crest_ahead = notes.windows(2).any(|pair| {
             let (crest, after) = (pair[0], pair[1]);
@@ -347,11 +360,49 @@ impl Rally {
             safe_speed
         };
         let throttle = ((safe_speed - speed) * 0.4).clamp(-1.0, 1.0);
+        let hairpin = notes.iter().find_map(|note| match note.kind {
+            track::NoteKind::Turn {
+                direction,
+                severity: 0,
+            } if (note.start..note.start + FLICK_SAMPLES).contains(&anchor) => {
+                Some((direction, note.end))
+            }
+            _ => None,
+        });
+        let flick = hairpin
+            .filter(|&(_, end)| {
+                let mut turn = self.track.sample(end).heading - car.heading;
+                while turn > std::f32::consts::PI {
+                    turn -= std::f32::consts::TAU;
+                }
+                while turn < -std::f32::consts::PI {
+                    turn += std::f32::consts::TAU;
+                }
+                turn.abs() > FLICK_TURN && speed > FLICK_SPEED && !car.airborne
+            })
+            .map(|(direction, _)| direction);
+        let steer = match flick {
+            Some(direction) => direction.sign(),
+            None => (error * 3.0 - car.yaw_rate * 0.15).clamp(-1.0, 1.0),
+        };
         Controls {
-            throttle,
-            steer: (error * 3.0 - car.yaw_rate * 0.15).clamp(-1.0, 1.0),
-            handbrake: false,
+            throttle: if flick.is_some() { 0.3 } else { throttle },
+            steer,
+            handbrake: flick.is_some(),
         }
+    }
+
+    fn racing_line(&self, index: usize) -> f32 {
+        let window = |reach: usize| {
+            let first = index.saturating_sub(reach);
+            let count = (index + reach + 1 - first) as f32;
+            (first..=index + reach)
+                .map(|near| self.track.sample(near).curvature)
+                .sum::<f32>()
+                / count
+        };
+        let limit = (self.track.half_width(index) - LINE_MARGIN).max(0.0);
+        ((window(LINE_NARROW) - window(LINE_WIDE)) * LINE_GAIN).clamp(-limit, limit)
     }
 
     fn read_controls(&mut self, input: &Input) {
@@ -1037,6 +1088,7 @@ impl Game for Rally {
             jungle,
             birds: jungle * daytime::phase(self.clock).daylight,
             stream,
+            listener: self.listener,
         };
         self.sound.update(audio, &mix);
     }
