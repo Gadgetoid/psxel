@@ -22,6 +22,7 @@ const STREAM_KEEP: f32 = 8.0;
 const STREAM_SINK: f32 = 0.6;
 const STREAM_CUT: f32 = 6.0;
 const STREAM_DIP: f32 = 1.6;
+const PERCH: f32 = 0.3;
 const STREAM_STEER: f32 = 0.06;
 const STREAM_SOURCE: f32 = 0.35;
 const STREAM_MOUTH: usize = 5;
@@ -575,8 +576,18 @@ impl Track {
                 (a.1.distance - a.1.point.width).total_cmp(&(b.1.distance - b.1.point.width))
             });
         if let Some((stream, hit)) = stream {
+            let in_lake = self
+                .lakes
+                .iter()
+                .any(|lake| lake.hit(hit.point.x, hit.point.z, LAKE_LEVEE).is_some());
+            let level = if in_lake {
+                hit.point.surface
+            } else {
+                let floor = self.terrain(hit.point.x, hit.point.z).height;
+                hit.point.surface.min(floor + hit.point.depth + PERCH)
+            };
             return Some(WaterPoint {
-                level: hit.point.surface,
+                level,
                 along: hit.point.phase,
                 across: hit.lateral,
                 rush: hit.point.rush,
@@ -1246,7 +1257,7 @@ impl Track {
                     surface.min(ground)
                 };
             } else if step > FALL_MIN {
-                let drop = step.min(FALL_MAX);
+                let drop = if uphill { step.min(FALL_MAX) } else { step };
                 if uphill {
                     points.push(point(back_x, back_z, surface, true));
                     surface += drop;

@@ -3874,6 +3874,33 @@ mod tests {
     }
 
     #[test]
+    fn streams_do_not_hang_above_the_ground() {
+        for seed in 0..6u64 {
+            let mut track = Track::new(seed);
+            track.ensure(3000);
+            for stream in track.rivers.iter().chain(&track.fords) {
+                for pair in stream.path.windows(2) {
+                    let (a, b) = (pair[0], pair[1]);
+                    let length = (b.x - a.x).hypot(b.z - a.z).max(1e-3);
+                    let (nx, nz) = (-(b.z - a.z) / length, (b.x - a.x) / length);
+                    for side in [-1.0f32, 1.0] {
+                        let reach = side * a.width * 2.0;
+                        let (x, z) = (a.x + nx * reach, a.z + nz * reach);
+                        if let Some(level) = track.water_at(x, z) {
+                            let depth = level - track.terrain(x, z).height;
+                            assert!(
+                                depth < 5.0,
+                                "seed {seed} stream {}: {depth}",
+                                stream.crossing
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn lakes_lie_beside_the_road_and_hold_their_water() {
         let mut count = 0;
         for seed in 0..12u64 {
