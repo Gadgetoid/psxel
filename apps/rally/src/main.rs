@@ -92,6 +92,7 @@ const MODES: [(Mode, &str); 2] = [
 const MENU_Y: i16 = 104;
 const MENU_SPACING: i16 = 22;
 const NOTICE: f32 = 1.5;
+const COUNTDOWN_TIER: usize = 1;
 const SPRAY_COLOR: [u8; 3] = [205, 220, 230];
 const MIST_CAP: f32 = 1.2;
 const MIST_DEPTH: f32 = 0.05;
@@ -721,11 +722,13 @@ impl Rally {
 
         let call_distance = CALL_AHEAD + speed.max(0.0) * CALL_SECONDS;
         while let Some(note) = self.track.notes.get(self.called) {
-            if Track::distance(note.start) - distance < call_distance {
+            if note.start <= self.car.index {
+                self.called += 1;
+            } else if Track::distance(note.start) - distance < call_distance {
                 self.called += 1;
                 self.fresh_call = 0.6;
-                self.sound
-                    .say(codriver::words(note), codriver::tier(speed.abs(), note));
+                let words = codriver::words(&self.track, note);
+                self.sound.say(words, codriver::tier(speed.abs(), note));
             } else {
                 break;
             }
@@ -1390,8 +1393,14 @@ impl Game for Rally {
                     return;
                 }
             }
-            State::Countdown(remaining) => {
-                let remaining = remaining - DT;
+            State::Countdown(before) => {
+                let remaining = before - DT;
+                for mark in [3, 2, 1, 0] {
+                    if before >= mark as f32 && remaining < mark as f32 {
+                        self.sound
+                            .say(vec![codriver::countdown(mark)], COUNTDOWN_TIER);
+                    }
+                }
                 self.controls.steer = 0.0;
                 self.controls.throttle = 0.0;
                 self.controls.handbrake = true;

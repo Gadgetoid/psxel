@@ -1,4 +1,4 @@
-use crate::track::{Direction, NoteKind, PaceNote};
+use crate::track::{Direction, NoteKind, PaceNote, Track};
 
 macro_rules! clip {
     ($tier:literal, $name:literal) => {
@@ -51,10 +51,20 @@ words! {
     Dam => "dam",
     Arch => "arch",
     Humpback => "humpback",
+    Square => "square",
+    DontCut => "dont_cut",
+    Ditch => "ditch",
+    Go => "go",
 }
 
 pub const TIERS: usize = 3;
 const BRISK_SPEED: f32 = 20.0;
+const SQUARE_ANGLE: (f32, f32) = (1.2, 1.9);
+const SQUARE_LENGTH: usize = 12;
+const DITCH_CUT: f32 = 0.3;
+const DRIFT_BANK: f32 = 0.3;
+const CUT_REACH: f32 = 3.0;
+const CUT_SEVERITY: u8 = 3;
 const URGENT_SPEED: f32 = 34.0;
 const NUMBERS: [Word; 6] = [
     Word::One,
@@ -72,7 +82,39 @@ fn direction(direction: Direction) -> Word {
     }
 }
 
-pub fn words(note: &PaceNote) -> Vec<Word> {
+fn square(track: &Track, note: &PaceNote) -> bool {
+    let turned = (track.sample(note.end).heading - track.sample(note.start).heading).abs();
+    note.end - note.start <= SQUARE_LENGTH && (SQUARE_ANGLE.0..=SQUARE_ANGLE.1).contains(&turned)
+}
+
+fn hazard(track: &Track, note: &PaceNote, side: f32) -> Option<bool> {
+    let mut found = None;
+    for index in note.start..=note.end {
+        let drift = track.snow_bank(index, side) > DRIFT_BANK;
+        if track.ditch(index, side) > DITCH_CUT && !drift {
+            return Some(true);
+        }
+        let solid = drift
+            || track.obstacle(index, side).is_some_and(|obstacle| {
+                !obstacle.barrier && obstacle.lateral.abs() < track.shoulder(index) + CUT_REACH
+            });
+        if solid {
+            found = Some(false);
+        }
+    }
+    found
+}
+
+pub fn countdown(number: i32) -> Word {
+    match number {
+        3 => Word::Three,
+        2 => Word::Two,
+        1 => Word::One,
+        _ => Word::Go,
+    }
+}
+
+pub fn words(track: &Track, note: &PaceNote) -> Vec<Word> {
     let mut words = Vec::new();
     match note.kind {
         NoteKind::Turn {
@@ -88,7 +130,11 @@ pub fn words(note: &PaceNote) -> Vec<Word> {
             if note.caution() {
                 words.push(Word::Caution);
             }
-            words.extend([direction(turn), NUMBERS[(severity as usize - 1).min(5)]]);
+            if severity == 1 && square(track, note) {
+                words.extend([Word::Square, direction(turn)]);
+            } else {
+                words.extend([direction(turn), NUMBERS[(severity as usize - 1).min(5)]]);
+            }
         }
         NoteKind::Crest => words.push(Word::Crest),
         NoteKind::Jump => words.push(Word::Jump),
@@ -103,6 +149,17 @@ pub fn words(note: &PaceNote) -> Vec<Word> {
         NoteKind::Dam => words.push(Word::Dam),
         NoteKind::Arch => words.push(Word::Arch),
         NoteKind::Humpback => words.push(Word::Humpback),
+    }
+    if let NoteKind::Turn {
+        direction: turn,
+        severity: 0..=CUT_SEVERITY,
+    } = note.kind
+    {
+        match hazard(track, note, turn.sign()) {
+            Some(true) => words.extend([Word::DontCut, Word::Ditch]),
+            Some(false) => words.push(Word::DontCut),
+            None => {}
+        }
     }
     if note.long {
         words.push(Word::Long);
@@ -139,20 +196,45 @@ mod tests {
             let mut track = Track::new(seed);
             track.ensure(3000);
             for note in &track.notes {
-                let words = words(note);
+                let words = words(&track, note);
                 assert!(!words.is_empty(), "{note:?}");
                 if let NoteKind::Turn { severity, .. } = note.kind {
                     if severity > 0 {
-                        assert!(words.contains(&NUMBERS[severity as usize - 1]), "{note:?}");
+                        assert!(
+                            words.contains(&NUMBERS[severity as usize - 1])
+                                || words.contains(&Word::Square),
+                            "{note:?}"
+                        );
                     } else {
                         assert!(words.contains(&Word::Hairpin), "{note:?}");
                     }
+                }
+                if words.contains(&Word::DontCut) {
+                    assert!(matches!(
+                        note.kind,
+                        NoteKind::Turn {
+                            severity: 0..=CUT_SEVERITY,
+                            ..
+                        }
+                    ));
+                }
+                if let (
+                    true,
+                    NoteKind::Turn {
+                        direction: turn, ..
+                    },
+                ) = (words.contains(&Word::Ditch), note.kind)
+                {
+                    assert!((note.start..=note.end).any(|index| {
+                        track.ditch(index, turn.sign()) > DITCH_CUT
+                            && track.snow_bank(index, turn.sign()) <= DRIFT_BANK
+                    }));
                 }
                 kinds.insert(std::mem::discriminant(&note.kind));
                 assert!(tier(0.0, note) < TIERS && tier(60.0, note) < TIERS);
             }
         }
         assert!(kinds.len() >= 8, "{}", kinds.len());
-        assert_eq!(CLIPS.len(), Word::Humpback as usize + 1);
+        assert_eq!(CLIPS.len(), Word::Go as usize + 1);
     }
 }
