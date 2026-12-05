@@ -9,21 +9,25 @@ pub struct Viewport {
     pub height: u32,
 }
 
+const INTEGER_FILL: f32 = 0.85;
+
 pub fn letterbox(surface_width: u32, surface_height: u32) -> Viewport {
     let aspect_width = |height: u32| height * 4 / 3;
-    let integer_scale =
-        (surface_height / DISPLAY_HEIGHT).min(surface_width * 3 / 4 / DISPLAY_HEIGHT);
-    let (width, height) = if integer_scale >= 1 {
-        let height = DISPLAY_HEIGHT * integer_scale;
-        (aspect_width(height), height)
-    } else if surface_width * 3 >= surface_height * 4 {
-        (aspect_width(surface_height), surface_height)
+    let fit_height = surface_height.min(surface_width * 3 / 4);
+    let integer_scale = fit_height / DISPLAY_HEIGHT;
+    let integer_height = DISPLAY_HEIGHT * integer_scale;
+    let height = if integer_scale >= 1 && integer_height as f32 >= fit_height as f32 * INTEGER_FILL
+    {
+        integer_height
     } else {
-        (surface_width, surface_width * 3 / 4)
+        fit_height
     };
+    let width = aspect_width(height).min(surface_width);
+    let spare = surface_height - height;
+    let portrait = surface_height > surface_width;
     Viewport {
         x: (surface_width - width) / 2,
-        y: (surface_height - height) / 2,
+        y: if portrait { spare / 8 } else { spare / 2 },
         width: width.max(1),
         height: height.max(1),
     }
@@ -372,12 +376,21 @@ mod tests {
     }
 
     #[test]
+    fn phones_fill_the_width_and_sit_high_in_portrait() {
+        let portrait = letterbox(780, 1688);
+        assert_eq!((portrait.width, portrait.height), (780, 585));
+        assert!(portrait.y < (1688 - 585) / 4);
+        let landscape = letterbox(1688, 780);
+        assert_eq!((landscape.height, landscape.y), (720, 30));
+    }
+
+    #[test]
     fn fit_below_native_size() {
         assert_eq!(
             letterbox(200, 400),
             Viewport {
                 x: 0,
-                y: 125,
+                y: 31,
                 width: 200,
                 height: 150
             }
