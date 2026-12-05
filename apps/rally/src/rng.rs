@@ -67,6 +67,11 @@ pub fn value_noise(seed: u64, x: f32) -> f32 {
     a + (b - a) * smooth
 }
 
+pub fn smooth(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 pub fn value_noise_2d(seed: u64, x: f32, y: f32) -> f32 {
     let (cx, cy) = (x.floor(), y.floor());
     let (tx, ty) = (x - cx, y - cy);

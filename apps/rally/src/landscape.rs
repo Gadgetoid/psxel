@@ -10,6 +10,7 @@ use crate::blend::{Choice, Kind};
 use crate::render::{fog_amount, units, world_to_psx, Camera, Point, Renderer, Surface};
 use crate::rng::{hash, hash_float, Rng};
 use crate::sprites::band_image;
+use crate::structure::{CLIFF_TEXELS, CLIFF_TILE};
 use crate::textures::{fog_band, Atlas, Image};
 use crate::track::{Track, WaterPoint};
 use crate::water::{Corner, Waters, WATER_LIFT};
@@ -22,9 +23,9 @@ pub const LATTICE: f32 = 8.0;
 const NEAR_RADIUS: f32 = 112.0;
 const FAR_RADIUS: f32 = 256.0;
 const PROP_RADIUS: f32 = 210.0;
-const GROUND_BIAS: i32 = 200;
+pub const GROUND_BIAS: i32 = 200;
 const UNDER_ROAD: f32 = 0.15;
-const SLOT_DEPTH: f32 = 0.3;
+const BORE_MARGIN: f32 = 0.5;
 const CACHE_LIMIT: usize = 120_000;
 const DETAIL: i32 = 4;
 const FINE: f32 = LATTICE / DETAIL as f32;
@@ -33,11 +34,11 @@ const WATER_DETAIL_RADIUS: f32 = 160.0;
 const DETAIL_ERROR: f32 = 0.3;
 const DETAIL_REACH: f32 = 24.0;
 const STEEP: f32 = 0.75;
-const CLIFF_TEXELS: f32 = 8.0;
-const CLIFF_TILE: f32 = 64.0;
+const LANE_REACH: f32 = 4.0;
 const DETAIL_BUDGET: usize = 24;
 const FOREST_MIN: f32 = 0.02;
-const FOREST_HAZE: f32 = 0.55;
+pub const FOREST_HAZE: f32 = 0.55;
+const FOREST_TOP_SHADE: f32 = 0.55;
 const FOREST_TEXELS: f32 = 6.0;
 const JUNGLE_DENSITY: f32 = 2.2;
 
@@ -46,7 +47,7 @@ struct Vertex {
     height: f32,
     road_index: u32,
     road_distance: f32,
-    slot: bool,
+    bore: Option<f32>,
     water: Option<WaterPoint>,
     cover: f32,
 }
@@ -92,12 +93,20 @@ impl Landscape {
         self.vertex(track, gx * DETAIL, gz * DETAIL)
     }
 
+    fn in_bore(vertices: &[Vertex]) -> bool {
+        let floor = vertices
+            .iter()
+            .filter_map(|vertex| vertex.bore)
+            .reduce(f32::max);
+        floor.is_some_and(|floor| vertices.iter().any(|vertex| vertex.height < floor))
+    }
+
     fn vertex(&self, track: &Track, fx: i32, fz: i32) -> Vertex {
         if let Some(vertex) = self.cache.borrow().get(&(fx, fz)) {
             return *vertex;
         }
         let (x, z) = (fx as f32 * FINE, fz as f32 * FINE);
-        let terrain = track.drawn_terrain(x, z);
+        let terrain = track.terrain(x, z);
         let (road_index, road_distance) = terrain
             .road
             .map(|road| (road.index as u32, road.distance))
@@ -110,10 +119,7 @@ impl Landscape {
                     UNDER_ROAD * (1.0 - (road.distance - half).max(0.0) / LATTICE).clamp(0.0, 1.0);
             }
         }
-        let slot = track.tunnel_slot(x, z);
-        if let Some(road) = terrain.road.filter(|_| slot) {
-            height = height.min(track.ground(road.index, road.t, 0.0) - SLOT_DEPTH);
-        }
+        let bore = track.bore_floor(x, z, BORE_MARGIN);
         let cover = track.forest_cover(x, z, terrain.road);
         let canopy = if cover > 0.0 {
             track.canopy(x, z, cover)
@@ -127,7 +133,7 @@ impl Landscape {
             height,
             road_index,
             road_distance,
-            slot,
+            bore,
             water: track.water_surface(x, z, terrain.road),
         };
         let mut cache = self.cache.borrow_mut();
@@ -145,21 +151,20 @@ impl Landscape {
         }
         let (fx, fz) = self.focus.get();
         let centre = ((gx as f32 + 0.5) * LATTICE, (gz as f32 + 0.5) * LATTICE);
+        if track.bore_floor(centre.0, centre.1, LATTICE).is_some() {
+            self.detail.borrow_mut().insert((gx, gz), DETAIL);
+            return DETAIL;
+        }
         let distance = (centre.0 - fx).hypot(centre.1 - fz);
         if distance > DETAIL_RADIUS + LATTICE
             && (distance > WATER_DETAIL_RADIUS || !self.wet_cell(track, gx, gz, 1))
         {
             return 1;
         }
-        let at_portal = [(0, 0), (1, 0), (0, 1), (1, 1)]
-            .iter()
-            .any(|&(dx, dz)| self.coarse(track, gx + dx, gz + dz).slot);
-        if !at_portal {
-            if self.budget.get() == 0 {
-                return 1;
-            }
-            self.budget.set(self.budget.get() - 1);
+        if self.budget.get() == 0 {
+            return 1;
         }
+        self.budget.set(self.budget.get() - 1);
         let detail = self.measure_detail(track, gx, gz);
         self.detail.borrow_mut().insert((gx, gz), detail);
         detail
@@ -435,17 +440,9 @@ impl Landscape {
                     let forest = covers.iter().any(|&canopy| canopy > FOREST_MIN);
                     let textured = textured || forest;
                     let buried = if cells_across == 1 {
-                        corners.iter().any(|vertex| vertex.slot)
+                        Self::in_bore(&corners)
                     } else {
-                        let step = DETAIL / cells_across;
-                        [(0, 0), (1, 0), (0, 1), (1, 1)].iter().all(|&(di, dj)| {
-                            self.vertex(
-                                track,
-                                gx * DETAIL + (i + di) * step,
-                                gz * DETAIL + (j + dj) * step,
-                            )
-                            .slot
-                        })
+                        Self::in_bore(&fine)
                     };
                     if buried {
                         continue;
@@ -468,8 +465,17 @@ impl Landscape {
                         && (high - low) / sub > STEEP
                         && track.riverbed(qx + sub * 0.5, qz + sub * 0.5);
                     let steep = !wet && !bank && !forest && (high - low) / sub > STEEP;
+                    let lane = steep && {
+                        let (cx, cz) = (qx + sub * 0.5, qz + sub * 0.5);
+                        track.terrain(cx, cz).road.is_some_and(|road| {
+                            road.distance < track.shoulder(road.index) + LANE_REACH
+                                && track.lane_bank(road.index, road.lateral) > 0.0
+                        })
+                    };
                     let image_of = |biome: &crate::biome::Biome| {
-                        if steep {
+                        if lane {
+                            (tiled(&art.verge_dirt), true)
+                        } else if steep {
                             (
                                 art.cliff(biome.ground, hash(track.seed, ix as u64, iz as u64)),
                                 true,
@@ -523,7 +529,9 @@ impl Landscape {
                         let direct = lighting.sun[c] as f32 / 255.0 * shade;
                         ((ambient + direct) * 128.0).clamp(0.0, 255.0) as u8
                     });
-                    let color = if forest && textured {
+                    let color = if forest && textured && !forest_wall {
+                        scale_rgb(lit, FOREST_TOP_SHADE)
+                    } else if forest && textured {
                         lit
                     } else if forest {
                         [0, 1, 2]
@@ -639,7 +647,12 @@ impl Landscape {
                         } else {
                             lighting.fog
                         };
-                        Surface::textured(faded.texture).tinted(fog_tint_from(average, fog))
+                        let tint = if windowed {
+                            fog
+                        } else {
+                            fog_tint_from(average, fog)
+                        };
+                        Surface::textured(faded.texture).tinted(tint)
                     } else {
                         Surface::gouraud()
                     };
@@ -706,78 +719,17 @@ impl Landscape {
         );
         for iz in cz - reach..=cz + reach {
             for ix in cx - reach..=cx + reach {
-                let key = hash(track.seed ^ 0x9a0b, ix as u64, iz as u64);
-                if hash_float(key, 0, 0) > 0.6 {
+                let Some(Scattered { prop, x, z, key }) = self.prop_at(track, ix, iz) else {
                     continue;
-                }
-                let x = (ix as f32 + hash_float(key, 1, 0)) * LATTICE;
-                let z = (iz as f32 + hash_float(key, 2, 0)) * LATTICE;
+                };
                 if !view.visible(x, z, 6.0, PROP_RADIUS) {
                     continue;
                 }
-                let vertex = self.coarse(track, ix, iz);
-                if vertex.road_index == u32::MAX || vertex.road_distance < 5.0 * LATTICE {
-                    let Some(road) = track.terrain(x, z).road else {
-                        continue;
-                    };
-                    if road.distance < track.shoulder(road.index) + 3.0
-                        || track.in_forest(road.index, road.lateral)
-                    {
-                        continue;
-                    }
-                }
-                if track.structure_at(x, z, 2.0).is_some() || track.riverbed(x, z) {
-                    continue;
-                }
-                if vertex.road_index == u32::MAX {
-                    continue;
-                }
-                let index = vertex.road_index as usize;
-                let character = track.character(index);
-                let (a, b, t) = track.biomes.at(Track::distance(index));
-                let biome = if hash_float(key, 3, 0) < t {
-                    &BIOMES[b]
-                } else {
-                    &BIOMES[a]
-                };
-                let remote = (vertex.road_distance / 150.0).clamp(0.0, 0.6);
-                let jungle = if biome.ground == crate::art::Ground::Jungle {
-                    JUNGLE_DENSITY
-                } else {
-                    1.0
-                };
-                let density = biome.density
-                    * jungle
-                    * 0.55
-                    * (1.0 + character.forest * 2.2)
-                    * (1.0 - character.open * 0.7)
-                    * (1.0 - remote);
-                if hash_float(key, 4, 0) > density {
-                    continue;
-                }
-                let options: Vec<(Prop, f32)> = biome
-                    .props
-                    .iter()
-                    .copied()
-                    .filter(|(prop, _)| {
-                        !matches!(prop, Prop::Spectator | Prop::FencePost | Prop::HayBale)
-                            || vertex.road_distance < 25.0
-                    })
-                    .filter(|(prop, _)| character.forest < 0.5 || prop.is_tree())
-                    .collect();
-                if options.is_empty() {
-                    continue;
-                }
-                let weights: Vec<f32> = options.iter().map(|(_, weight)| *weight).collect();
-                let prop = options[Rng::new(key).pick_weighted(&weights)].0;
                 let distance = ((x - camera.x).powi(2) + (z - camera.z).powi(2)).sqrt();
                 if distance < 3.0
                     || (distance > 130.0
                         && matches!(prop, Prop::SmallRock | Prop::Bush | Prop::Scrub))
                 {
-                    continue;
-                }
-                if self.slope_at(track, x, z) > prop.max_slope() {
                     continue;
                 }
                 let y = self.height_at(track, x, z);
@@ -808,6 +760,106 @@ impl Landscape {
                 );
             }
         }
+    }
+}
+
+pub struct Scattered {
+    pub prop: Prop,
+    pub x: f32,
+    pub z: f32,
+    pub key: u64,
+}
+
+impl Landscape {
+    pub fn prop_at(&self, track: &Track, ix: i32, iz: i32) -> Option<Scattered> {
+        let key = hash(track.seed ^ 0x9a0b, ix as u64, iz as u64);
+        if hash_float(key, 0, 0) > 0.6 {
+            return None;
+        }
+        let x = (ix as f32 + hash_float(key, 1, 0)) * LATTICE;
+        let z = (iz as f32 + hash_float(key, 2, 0)) * LATTICE;
+        let vertex = self.coarse(track, ix, iz);
+        if vertex.road_index == u32::MAX || vertex.road_distance < 5.0 * LATTICE {
+            let road = track.terrain(x, z).road?;
+            if road.distance < track.shoulder(road.index) + 3.0
+                || track.in_forest(road.index, road.lateral)
+            {
+                return None;
+            }
+        }
+        if track.structure_at(x, z, 2.0).is_some()
+            || track.riverbed(x, z)
+            || track.near_piece(x, z, 2.0)
+            || vertex.road_index == u32::MAX
+        {
+            return None;
+        }
+        let index = vertex.road_index as usize;
+        let character = track.character(index);
+        let (a, b, t) = track.biomes.at(Track::distance(index));
+        let biome = if hash_float(key, 3, 0) < t {
+            &BIOMES[b]
+        } else {
+            &BIOMES[a]
+        };
+        let remote = (vertex.road_distance / 150.0).clamp(0.0, 0.6);
+        let jungle = if biome.ground == crate::art::Ground::Jungle {
+            JUNGLE_DENSITY
+        } else {
+            1.0
+        };
+        let density = biome.density
+            * jungle
+            * 0.55
+            * (1.0 + character.forest * 2.2)
+            * (1.0 - character.open * 0.7)
+            * (1.0 - remote);
+        if hash_float(key, 4, 0) > density {
+            return None;
+        }
+        let options: Vec<(Prop, f32)> = biome
+            .props
+            .iter()
+            .copied()
+            .filter(|(prop, _)| {
+                !matches!(prop, Prop::Spectator | Prop::FencePost | Prop::HayBale)
+                    || vertex.road_distance < 25.0
+            })
+            .filter(|(prop, _)| character.forest < 0.5 || prop.is_tree())
+            .collect();
+        if options.is_empty() {
+            return None;
+        }
+        let weights: Vec<f32> = options.iter().map(|(_, weight)| *weight).collect();
+        let prop = options[Rng::new(key).pick_weighted(&weights)].0;
+        if self.slope_at(track, x, z) > prop.max_slope() {
+            return None;
+        }
+        Some(Scattered { prop, x, z, key })
+    }
+
+    pub fn solid_near(&self, track: &Track, x: f32, z: f32, reach: f32) -> Vec<(f32, f32, f32)> {
+        let (low_x, high_x) = (
+            ((x - reach) / LATTICE).floor() as i32,
+            ((x + reach) / LATTICE).floor() as i32,
+        );
+        let (low_z, high_z) = (
+            ((z - reach) / LATTICE).floor() as i32,
+            ((z + reach) / LATTICE).floor() as i32,
+        );
+        let mut solids = Vec::new();
+        for iz in low_z..=high_z {
+            for ix in low_x..=high_x {
+                let Some(scattered) = self.prop_at(track, ix, iz) else {
+                    continue;
+                };
+                let scale = 0.8 + hash_float(scattered.key, 5, 0) * 0.5;
+                if let Some(radius) = scattered.prop.trunk_radius(scale) {
+                    solids.push((scattered.x, scattered.z, radius));
+                }
+            }
+        }
+        solids
     }
 }
 

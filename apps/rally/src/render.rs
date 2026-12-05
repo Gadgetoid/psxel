@@ -145,6 +145,7 @@ pub struct Renderer {
     pub force_bucket: Option<usize>,
     pub force_otz: Option<u32>,
     pub polygons: usize,
+    group: Option<(u32, Vec<(i32, Primitive)>)>,
 }
 
 impl Renderer {
@@ -170,6 +171,7 @@ impl Renderer {
             force_bucket: None,
             force_otz: None,
             polygons: 0,
+            group: None,
         }
     }
 
@@ -333,9 +335,27 @@ impl Renderer {
             }
         };
         self.polygons += 1;
+        if let Some((_, members)) = self.group.as_mut() {
+            members.push((depth_bias, primitive));
+            return;
+        }
         match self.force_bucket {
             Some(bucket) => self.ot.add_at(bucket, primitive),
             None => self.ot.add(otz, primitive),
+        }
+    }
+
+    pub fn begin_group(&mut self, otz: u32) {
+        self.group = Some((otz, Vec::new()));
+    }
+
+    pub fn end_group(&mut self) {
+        let Some((otz, mut members)) = self.group.take() else {
+            return;
+        };
+        members.sort_by_key(|(layer, _)| *layer);
+        for (_, primitive) in members {
+            self.ot.add(otz, primitive);
         }
     }
 

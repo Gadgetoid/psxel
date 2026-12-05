@@ -2,11 +2,13 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use crate::biome::BiomeSchedule;
-use crate::rng::{value_noise, value_noise_2d, Rng};
+use crate::rng::{smooth, value_noise, value_noise_2d, Rng};
 
 mod forest;
+mod pieces;
 mod water;
 
+pub use pieces::{Piece, PieceKind};
 use water::*;
 pub use water::{Fall, Humpback, Lake, Stream, StreamPoint, WaterPoint};
 
@@ -181,6 +183,7 @@ struct Bump {
     height: f32,
     width: f32,
     flat: f32,
+    tail: f32,
 }
 
 struct Calm {
@@ -363,11 +366,15 @@ pub struct Tunnel {
 pub enum TunnelStyle {
     Square,
     Arched,
+    Hewn,
     Gallery(f32),
 }
 
 pub const STRUCTURE_KERB: f32 = 0.6;
 pub const TUNNEL_HEIGHT: f32 = 5.0;
+pub const BORE_CROWN: f32 = 7.0;
+const TUNNEL_MIN_COVER: f32 = BORE_CROWN + 2.0;
+const GALLERY_COVER: f32 = TUNNEL_HEIGHT + 1.0;
 const RAVINE_CHANCE: f32 = 0.2;
 const RAVINE_REACH: f32 = 120.0;
 const RAVINE_FADE: f32 = 30.0;
@@ -379,6 +386,11 @@ const WALL_CHANCE: f32 = 0.22;
 const WALL_OFFSET: f32 = 0.8;
 pub const WALL_HEIGHT: f32 = 1.1;
 pub const WALL_THICKNESS: f32 = 0.6;
+const HEDGE_CHANCE: f32 = 0.6;
+const HEDGE_OFFSET: f32 = DITCH_OFFSET + DITCH_WIDTH + 0.2;
+pub const HEDGE_HEIGHT: f32 = 1.9;
+const HEDGE_THICKNESS: f32 = 1.4;
+const HEDGE_DITCH: f32 = 0.8;
 const BARRIER_HEIGHT: f32 = 0.8;
 const BARRIER_THICKNESS: f32 = 0.3;
 const BARRIER_OFFSET: f32 = 0.3;
@@ -393,6 +405,7 @@ pub struct Obstacle {
     pub barrier: bool,
     pub trees: bool,
     pub rock: bool,
+    pub hedge: bool,
 }
 const RAVINE_RIVER_CHANCE: f32 = 0.5;
 const GAP_CHANCE: f32 = 0.35;
@@ -469,8 +482,10 @@ const CHICANE_ANGLE: f32 = 0.7;
 const CHICANE_LINK: usize = 1;
 const CHICANE_EXIT: usize = 4;
 const RIVERSIDE_LENGTH: usize = 20;
+const PIECE_LENGTH: usize = 16;
 const HUMP_HEIGHT: f32 = HUMP_RISE;
 const ARCHED_CHANCE: f32 = 0.5;
+const HEWN_CHANCE: f32 = 0.35;
 const ARCHED_COVER: f32 = 7.5;
 const GALLERY_SEVERITY: u8 = 3;
 const GALLERY_BEND_LENGTH: usize = 14;
@@ -504,6 +519,9 @@ const YUMP_LENGTH: usize = 22;
 const YUMP_SPACING: (f32, f32) = (14.0, 19.0);
 const YUMP_HEIGHT: (f32, f32) = (0.7, 1.1);
 const YUMP_WIDTH: f32 = 4.0;
+const YUMP_VARY: f32 = 0.22;
+const YUMP_SHIFT: f32 = 2.0;
+const BUMP_TAIL: (f32, f32) = (0.65, 1.55);
 const YUMP_GRADE: f32 = 0.09;
 pub const YUMP_SPEED: f32 = 24.0;
 const TUNNEL_CHANCE: f32 = 0.45;
@@ -513,10 +531,6 @@ const TUNNEL_COVER: f32 = 9.0;
 const TUNNEL_SHOULDER: f32 = 14.0;
 const TUNNEL_SPREAD: f32 = 45.0;
 const PORTAL_FACE: f32 = 6.0;
-const PORTAL_SET: f32 = 3.0;
-const PORTAL_RAMP: f32 = 3.0;
-const SLOT_REACH: f32 = 0.5;
-const SLOT_MARGIN: f32 = 1.5;
 pub const TUNNEL_ROOF_HALF: f32 = 15.0;
 
 const BRIDGE_CLEARANCE: f32 = 7.5;
@@ -531,10 +545,37 @@ const CAMBER_MAX: f32 = 0.085;
 const CAMBER_FADE: f32 = 5.0;
 const ADVERSE_CAMBER: f32 = 0.6;
 const ADVERSE_CURVATURE: f32 = 1.0 / 30.0;
-const UNDULATION_SHORT: f32 = 14.0;
-const UNDULATION_SHORT_HEIGHT: f32 = 0.12;
-const UNDULATION_LONG: f32 = 32.0;
-const UNDULATION_LONG_HEIGHT: f32 = 0.22;
+const UNDULATION_SHORT: f32 = 12.0;
+const UNDULATION_SHORT_HEIGHT: f32 = 0.2;
+const UNDULATION_LONG: f32 = 34.0;
+const UNDULATION_LONG_HEIGHT: f32 = 0.45;
+const SURFACE_JITTER: f32 = 0.04;
+const TILT_RUN: f32 = 28.0;
+const TILT_HEIGHT: f32 = 0.18;
+const ROAD_HUMP_RUN: f32 = 14.0;
+const ROAD_HUMP_THRESHOLD: f32 = 0.68;
+const ROAD_HUMP_FADE: f32 = 0.14;
+const ROAD_HUMP_HEIGHT: f32 = 0.35;
+const ROAD_HUMP_SIDE_RUN: f32 = 45.0;
+const KICK_RUN: f32 = 20.0;
+const KICK_THRESHOLD: f32 = 0.8;
+const KICK_FADE: f32 = 0.15;
+const KICK_HEIGHT: f32 = 0.22;
+const SURFACE_GAP_CLEAR: usize = 4;
+const DIP_RUN: f32 = 26.0;
+const DIP_THRESHOLD: f32 = 0.76;
+const DIP_SPAN: f32 = 14.0;
+const DIP_GRADE: f32 = 0.025;
+const DIP_FADE: f32 = 0.12;
+const DIP_DEPTH: f32 = 0.5;
+const DIP_EDGE: f32 = 0.85;
+const DIP_WET: f32 = 0.12;
+const DIP_FILL: f32 = 0.7;
+const POOL_REACH: usize = 16;
+const POOL_MIN_DEPTH: f32 = 0.08;
+const RUT_SPACING: f32 = 0.8;
+const RUT_DEPTH: f32 = 0.07;
+const RUT_CROWN: f32 = 0.03;
 const WASHBOARD_ZONE: f32 = 12.0;
 const SOFT_THRESHOLD: f32 = 0.62;
 const SOFT_PUDDLES: f32 = 2.5;
@@ -562,6 +603,7 @@ pub struct Track {
     pub dams: Vec<Dam>,
     pub arches: Vec<usize>,
     pub humpbacks: Vec<Humpback>,
+    pub pieces: Vec<Piece>,
     pub riversides: Vec<(usize, usize)>,
     culvert: Option<(usize, usize, f32)>,
     last_feature: usize,
@@ -576,6 +618,7 @@ pub struct Track {
     phases: [f32; 3],
     grid: HashMap<(i32, i32), Vec<u32>>,
     treeline_edges: RefCell<HashMap<(usize, bool), Option<f32>>>,
+    pool_levels: RefCell<HashMap<usize, Option<f32>>>,
 }
 
 const GRID_CELL: f32 = 64.0;
@@ -609,6 +652,12 @@ const DITCH_LENGTH: f32 = 60.0;
 const DITCH_THRESHOLD: f32 = 0.8;
 const DITCH_FADE: f32 = 0.08;
 const DITCH_START_INDEX: usize = 60;
+const LANE_RUN: f32 = 70.0;
+const LANE_THRESHOLD: f32 = 0.6;
+const LANE_FADE: f32 = 0.1;
+const LANE_HEIGHT: (f32, f32) = (0.5, 1.5);
+const LANE_VARY: f32 = 14.0;
+const LANE_RISE: f32 = 1.8;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RoadPoint {
@@ -676,6 +725,7 @@ impl Track {
             dams: Vec::new(),
             arches: Vec::new(),
             humpbacks: Vec::new(),
+            pieces: Vec::new(),
             riversides: Vec::new(),
             culvert: None,
             last_feature: 0,
@@ -690,6 +740,7 @@ impl Track {
             phases,
             grid: HashMap::new(),
             treeline_edges: RefCell::new(HashMap::new()),
+            pool_levels: RefCell::new(HashMap::new()),
         };
         track.push_samples(30, 0.0);
         track.ensure(200);
@@ -768,6 +819,7 @@ impl Track {
 
     fn touch(&mut self, (min_x, min_z, max_x, max_z): (f32, f32, f32, f32), reach: f32) {
         self.treeline_edges.get_mut().clear();
+        self.pool_levels.get_mut().clear();
         self.dirty
             .push((min_x - reach, min_z - reach, max_x + reach, max_z + reach));
     }
@@ -944,6 +996,7 @@ impl Track {
                 height: target - self.elevation(center),
                 width: BRIDGE_RAMP,
                 flat: 0.0,
+                tail: 1.0,
             });
             let reach = (BRIDGE_RAMP * 2.5 / SAMPLE) as usize;
             for earlier in index.saturating_sub(reach)..index {
@@ -1077,6 +1130,7 @@ impl Track {
                 barrier: false,
                 trees: false,
                 rock: false,
+                hedge: false,
             });
         }
         if self.arch_at(index).is_some() {
@@ -1087,7 +1141,11 @@ impl Track {
                 barrier: false,
                 trees: false,
                 rock: true,
+                hedge: false,
             });
+        }
+        if let Some(obstacle) = self.piece_obstacle(index, side) {
+            return Some(obstacle);
         }
         let flooded = |lateral: f32| {
             let (x, z) = self.sample(index).offset(lateral);
@@ -1101,6 +1159,7 @@ impl Track {
                 barrier: false,
                 trees: true,
                 rock: false,
+                hedge: false,
             });
         }
         self.barrier(index, side)
@@ -1112,17 +1171,26 @@ impl Track {
                 barrier: true,
                 trees: false,
                 rock: false,
+                hedge: false,
             })
             .or_else(|| {
                 self.wall(index, side)
                     .filter(|&lateral| !flooded(lateral))
-                    .map(|lateral| Obstacle {
-                        lateral,
-                        height: WALL_HEIGHT,
-                        thickness: WALL_THICKNESS,
-                        barrier: false,
-                        trees: false,
-                        rock: false,
+                    .map(|lateral| {
+                        let hedge = self.hedge(index, side);
+                        Obstacle {
+                            lateral,
+                            height: if hedge { HEDGE_HEIGHT } else { WALL_HEIGHT },
+                            thickness: if hedge {
+                                HEDGE_THICKNESS
+                            } else {
+                                WALL_THICKNESS
+                            },
+                            barrier: false,
+                            trees: false,
+                            rock: false,
+                            hedge,
+                        }
                     })
             })
     }
@@ -1161,8 +1229,7 @@ impl Track {
             }
             crate::art::Ground::Snow => return None,
         };
-        let run = (index / WALL_RUN) as u64;
-        let key = crate::rng::hash(self.seed ^ 0x3a11, run, (side > 0.0) as u64);
+        let key = self.wall_key(index, side);
         if crate::rng::hash_float(key, 0, 0) >= chance {
             return None;
         }
@@ -1170,7 +1237,28 @@ impl Track {
         if index % WALL_RUN < gap {
             return None;
         }
-        Some(side * (self.shoulder(index) + WALL_OFFSET))
+        let offset = if self.hedge(index, side) {
+            HEDGE_OFFSET
+        } else {
+            WALL_OFFSET
+        };
+        Some(side * (self.shoulder(index) + offset))
+    }
+
+    fn wall_key(&self, index: usize, side: f32) -> u64 {
+        let run = (index / WALL_RUN) as u64;
+        crate::rng::hash(self.seed ^ 0x3a11, run, (side > 0.0) as u64)
+    }
+
+    pub fn hedge(&self, index: usize, side: f32) -> bool {
+        matches!(
+            self.ground_at(index),
+            crate::art::Ground::Grass | crate::art::Ground::Wheat
+        ) && crate::rng::hash_float(self.wall_key(index, side), 2, 0) < HEDGE_CHANCE
+    }
+
+    fn hedged(&self, index: usize, side: f32) -> bool {
+        self.hedge(index, side) && self.wall(index, side).is_some()
     }
 
     pub fn is_deck(&self, index: usize) -> bool {
@@ -1422,7 +1510,7 @@ impl Track {
         {
             return false;
         }
-        self.add_tunnel(first, last, TUNNEL_COVER, TunnelStyle::Gallery(open));
+        self.add_tunnel(first, last, GALLERY_COVER, TunnelStyle::Gallery(open));
         let note = PaceNote {
             start: first.saturating_sub(8),
             end: first.saturating_sub(7),
@@ -1460,17 +1548,18 @@ impl Track {
     }
 
     fn bore_style(&self, start: usize) -> TunnelStyle {
-        if crate::rng::hash_float(self.seed ^ 0x7b0e, start as u64, 0) < ARCHED_CHANCE {
+        let roll = crate::rng::hash_float(self.seed ^ 0x7b0e, start as u64, 0);
+        let rough = matches!(
+            self.ground_at(start),
+            crate::art::Ground::Earth | crate::art::Ground::Jungle | crate::art::Ground::Snow
+        );
+        if rough && roll < HEWN_CHANCE {
+            TunnelStyle::Hewn
+        } else if roll < ARCHED_CHANCE {
             TunnelStyle::Arched
         } else {
             TunnelStyle::Square
         }
-    }
-
-    pub fn tunnel_at(&self, index: usize) -> Option<&Tunnel> {
-        self.tunnels
-            .iter()
-            .find(|tunnel| (tunnel.start..tunnel.end).contains(&index))
     }
 
     fn add_tunnel(&mut self, start: usize, end: usize, cover: f32, style: TunnelStyle) {
@@ -1479,6 +1568,11 @@ impl Track {
             self.samples[index].gallery = matches!(style, TunnelStyle::Gallery(_));
             self.mark_structure(index);
         }
+        let cover = if matches!(style, TunnelStyle::Gallery(_)) {
+            cover
+        } else {
+            cover.max(TUNNEL_MIN_COVER)
+        };
         self.tunnels.push(Tunnel {
             start,
             end,
@@ -1492,35 +1586,35 @@ impl Track {
         );
     }
 
-    pub fn tunnel_slot(&self, x: f32, z: f32) -> bool {
-        self.tunnels.iter().any(|tunnel| {
+    pub fn bore_floor(&self, x: f32, z: f32, margin: f32) -> Option<f32> {
+        self.tunnels.iter().find_map(|tunnel| {
             let middle = self.samples[(tunnel.start + tunnel.end) / 2];
             let half_length = (tunnel.end - tunnel.start) as f32 * SAMPLE * 0.5;
-            if (middle.x - x).hypot(middle.z - z) > half_length + SLOT_REACH + 20.0 {
-                return false;
+            if (middle.x - x).hypot(middle.z - z) > half_length + margin + 20.0 {
+                return None;
             }
-            let low = tunnel.start.saturating_sub(3);
-            let high = (tunnel.end + 3).min(self.samples.len() - 2);
-            let Some(point) = (low..high)
+            let last = (tunnel.end - 1).min(self.samples.len() - 2);
+            let point = (tunnel.start..last)
                 .map(|index| self.project(index, x, z))
-                .min_by(|a, b| a.distance.total_cmp(&b.distance))
-            else {
-                return false;
+                .min_by(|a, b| a.distance.total_cmp(&b.distance))?;
+            let inside = point.overshoot < 0.01
+                && point.lateral.abs() < self.half_width(point.index) + STRUCTURE_KERB + margin;
+            let crown = if matches!(tunnel.style, TunnelStyle::Gallery(_)) {
+                TUNNEL_HEIGHT
+            } else {
+                BORE_CROWN
             };
-            let position = Self::distance(point.index) + point.t * SAMPLE;
-            let (first, last) = (Self::distance(tunnel.start), Self::distance(tunnel.end - 1));
-            let along = (first - position).max(position - last).max(0.0) + point.overshoot;
-            along < SLOT_REACH && point.lateral.abs() < self.half_width(point.index) + SLOT_MARGIN
+            inside.then(|| self.ground(point.index, point.t, 0.0) + crown)
         })
     }
 
     pub fn tunnel_hill(&self, x: f32, z: f32) -> bool {
         self.tunnels
             .iter()
-            .any(|tunnel| self.tunnel_cover(tunnel, x, z, 0.0).is_some())
+            .any(|tunnel| self.tunnel_cover(tunnel, x, z).is_some())
     }
 
-    fn tunnel_cover(&self, tunnel: &Tunnel, x: f32, z: f32, set_back: f32) -> Option<(f32, f32)> {
+    fn tunnel_cover(&self, tunnel: &Tunnel, x: f32, z: f32) -> Option<(f32, f32)> {
         let middle = self.samples[(tunnel.start + tunnel.end) / 2];
         let half_length = (tunnel.end - tunnel.start) as f32 * SAMPLE * 0.5;
         let reach = half_length + TUNNEL_SHOULDER + TUNNEL_SPREAD + 20.0;
@@ -1542,18 +1636,13 @@ impl Track {
         if inside < 0.0 {
             return None;
         }
-        let face = if set_back > 0.0 {
-            let face = ((inside - set_back) / PORTAL_RAMP).clamp(0.0, 1.0);
-            face * face * (3.0 - 2.0 * face)
-        } else {
-            1.0
-        };
-        let side = ((point.lateral.abs() - TUNNEL_SHOULDER) / TUNNEL_SPREAD).clamp(0.0, 1.0);
-        let side = 1.0 - side * side * (3.0 - 2.0 * side);
-        if matches!(tunnel.style, TunnelStyle::Gallery(_)) {
-            return None;
+        if let TunnelStyle::Gallery(open) = tunnel.style {
+            if point.lateral * open > -self.half_width(point.index) {
+                return None;
+            }
         }
-        let weight = face.sqrt() * side;
+        let side = ((point.lateral.abs() - TUNNEL_SHOULDER) / TUNNEL_SPREAD).clamp(0.0, 1.0);
+        let weight = 1.0 - side * side * (3.0 - 2.0 * side);
         if weight <= 0.0 {
             return None;
         }
@@ -1654,7 +1743,12 @@ impl Track {
             .bumps
             .iter()
             .map(|bump| {
-                let d = ((distance - bump.center).abs() - bump.flat).max(0.0) / bump.width;
+                let width = if distance > bump.center {
+                    bump.width * bump.tail
+                } else {
+                    bump.width
+                };
+                let d = ((distance - bump.center).abs() - bump.flat).max(0.0) / width;
                 bump.height * (-d * d).exp()
             })
             .sum();
@@ -1851,13 +1945,18 @@ impl Track {
                 let center = Self::distance(start + length / 2);
                 let width = self.rng.range(9.0, 15.0);
                 let height = self.rng.range(1.2, 3.8);
+                let tail = BUMP_TAIL.0
+                    + (BUMP_TAIL.1 - BUMP_TAIL.0)
+                        * crate::rng::hash_float(self.seed ^ 0xb7a1, start as u64, 0);
                 self.bumps.push(Bump {
                     center,
                     height,
                     width,
                     flat: 0.0,
+                    tail,
                 });
-                let jump = height / (width * width) > 0.022;
+                let sharpest = width * tail.min(1.0);
+                let jump = height / (sharpest * sharpest) > 0.022;
                 self.notes.push(PaceNote {
                     start: start + length / 2 - (width / SAMPLE) as usize,
                     end: start + length / 2,
@@ -1893,11 +1992,13 @@ impl Track {
                     + (YUMP_HEIGHT.1 - YUMP_HEIGHT.0) * crate::rng::hash_float(key, 2, 0);
                 let first = Self::distance(start + 6);
                 for crest in 0..count {
+                    let vary = |salt: u64| crate::rng::hash_float(key, 10 + crest as u64, salt);
                     self.bumps.push(Bump {
-                        center: first + crest as f32 * spacing,
-                        height,
-                        width: YUMP_WIDTH,
+                        center: first + crest as f32 * spacing + (vary(0) - 0.5) * 2.0 * YUMP_SHIFT,
+                        height: height * (1.0 + (vary(1) - 0.5) * 2.0 * YUMP_VARY),
+                        width: YUMP_WIDTH * (1.0 + (vary(2) - 0.5) * 2.0 * YUMP_VARY),
                         flat: 0.0,
+                        tail: 1.0 + (vary(3) - 0.5) * 2.0 * YUMP_VARY,
                     });
                 }
                 let last = first + (count - 1) as f32 * spacing;
@@ -1940,6 +2041,7 @@ impl Track {
                         height: HUMP_HEIGHT,
                         width: HUMP_WIDTH,
                         flat: 0.0,
+                        tail: 1.0,
                     }
                 } else {
                     Bump {
@@ -1947,6 +2049,7 @@ impl Track {
                         height: -FORD_DEPTH,
                         width: FORD_WIDTH,
                         flat: FORD_FLAT,
+                        tail: 1.0,
                     }
                 });
                 let frozen = self.ground_at(center) == crate::art::Ground::Snow;
@@ -1996,6 +2099,7 @@ impl Track {
                     height: KICKER_HEIGHT,
                     width: KICKER_WIDTH,
                     flat: 0.0,
+                    tail: 1.0,
                 });
                 let drop =
                     self.elevation(Self::distance(lip)) - self.elevation(Self::distance(landing));
@@ -2042,6 +2146,9 @@ impl Track {
             };
             if !placed {
                 self.drop_ford(center);
+            }
+            if !ford && !ravine && !tunnel && !gap && !yumps && !bump && length >= PIECE_LENGTH {
+                self.try_pieces(start, start + length);
             }
             if !ford
                 && !ravine
@@ -2569,10 +2676,6 @@ impl Track {
         if across <= 0.0 || beyond_end > DAM_ABUTMENT || across > DAM_REACH + DAM_FADE {
             return None;
         }
-        let smooth = |t: f32| {
-            let t = t.clamp(0.0, 1.0);
-            t * t * (3.0 - 2.0 * t)
-        };
         let floor = dam.road_y - dam.depth - across * DAM_VALLEY_FALL;
         let target = dam.road_y
             + (floor - dam.road_y) * smooth(across / DAM_FACE)
@@ -2705,14 +2808,6 @@ impl Track {
     }
 
     pub fn terrain(&self, x: f32, z: f32) -> Terrain {
-        self.terrain_with(x, z, 0.0)
-    }
-
-    pub fn drawn_terrain(&self, x: f32, z: f32) -> Terrain {
-        self.terrain_with(x, z, PORTAL_SET)
-    }
-
-    fn terrain_with(&self, x: f32, z: f32, portal_set_back: f32) -> Terrain {
         let mut terrain = self.terrain_raw(x, z);
         let road_guard = terrain.road.map_or(1.0, |road| {
             let half = self.half_width(road.index);
@@ -2734,7 +2829,7 @@ impl Track {
         });
         self.carve_water(&mut terrain, x, z, off_road);
         for tunnel in &self.tunnels {
-            if let Some((cover, weight)) = self.tunnel_cover(tunnel, x, z, portal_set_back) {
+            if let Some((cover, weight)) = self.tunnel_cover(tunnel, x, z) {
                 let raised = terrain.height + (cover - terrain.height) * weight;
                 terrain.height = terrain.height.max(raised);
             }
@@ -2746,6 +2841,7 @@ impl Track {
                 terrain.height += (terrain.height.min(target) - terrain.height) * weight;
             }
         }
+        self.level_pieces(&mut terrain, x, z);
         if let Some(road) = terrain.road {
             let shoulder = self.shoulder(road.index);
             if road.distance < shoulder + NEAR_ROAD && !self.tunnel_hill(x, z) {
@@ -3026,39 +3122,161 @@ impl Track {
     fn adverse(&self, index: usize) -> f32 {
         let distance = Self::distance(index);
         let curvature = self.sample(index).curvature.abs();
-        let smooth = |x: f32| {
-            let x = x.clamp(0.0, 1.0);
-            x * x * (3.0 - 2.0 * x)
-        };
         let fast = smooth((ADVERSE_CURVATURE - curvature) / (ADVERSE_CURVATURE * 0.4));
         let hilly = smooth((self.biomes.scalar(distance, |biome| biome.hilliness) - 0.9) / 0.3);
         let noise = value_noise(self.seed ^ 0xadce, distance / 180.0);
         smooth((noise - 0.7) / 0.08) * fast * hilly
     }
 
+    pub fn surface_nodes(&self, index: usize) -> [f32; 5] {
+        let half = self.half_width(index);
+        let rut = RUT_SPACING.min(half * 0.5);
+        [-half, -rut, 0.0, rut, half]
+    }
+
     fn undulation(&self, index: usize, t: f32, lateral: f32) -> f32 {
+        let a = self.surface_row(index, lateral);
+        let b = self.surface_row(index + 1, lateral);
+        a + (b - a) * t
+    }
+
+    fn surface_row(&self, index: usize, lateral: f32) -> f32 {
+        let half = self.half_width(index);
+        let across = (lateral / half).clamp(-1.0, 1.0);
+        self.undug_row(index, lateral) - self.mud_dip(index) * (1.0 - DIP_EDGE * across * across)
+    }
+
+    fn mud_dip(&self, index: usize) -> f32 {
+        let distance = Self::distance(index);
+        let muddy = self.biomes.scalar(distance, |biome| {
+            f32::from(u8::from(biome.road == crate::art::Road::Mud))
+        });
+        if muddy < 0.5 || self.paved(index) || self.near_gap(index, SURFACE_GAP_CLEAR) {
+            return 0.0;
+        }
+        let near_structure = (index.saturating_sub(2)..=index + 2)
+            .any(|near| self.is_structure(near) || self.sample(near).smooth);
+        if near_structure {
+            return 0.0;
+        }
+        let grade = (self.elevation(distance + DIP_SPAN) - self.elevation(distance - DIP_SPAN))
+            .abs()
+            / (2.0 * DIP_SPAN);
+        let level = smooth((DIP_GRADE - grade) / (DIP_GRADE * 0.4));
+        smooth((value_noise(self.seed ^ 0xd1b0, distance / DIP_RUN) - DIP_THRESHOLD) / DIP_FADE)
+            * DIP_DEPTH
+            * level
+    }
+
+    pub fn mud_pool(&self, index: usize, _t: f32) -> Option<f32> {
+        self.pool_level(index)
+            .or_else(|| self.pool_level(index + 1))
+    }
+
+    fn pool_level(&self, index: usize) -> Option<f32> {
+        if index < 2 || self.mud_dip(index) < DIP_WET {
+            return None;
+        }
+        let mut first = index;
+        while first > index.saturating_sub(POOL_REACH) && self.mud_dip(first - 1) >= DIP_WET {
+            first -= 1;
+        }
+        if let Some(level) = self.pool_levels.borrow().get(&first) {
+            return *level;
+        }
+        let mut last = index;
+        while last < index + POOL_REACH && self.mud_dip(last + 1) >= DIP_WET {
+            last += 1;
+        }
+        let height = |index: usize, lateral: f32| self.ground(index, 0.0, lateral);
+        let lowest = (first..=last)
+            .flat_map(|index| self.surface_nodes(index).map(|node| height(index, node)))
+            .fold(f32::MAX, f32::min);
+        let lip = (first..=last)
+            .flat_map(|index| {
+                let half = self.half_width(index);
+                [height(index, -half), height(index, half)]
+            })
+            .chain([height(first - 1, 0.0), height(last + 1, 0.0)])
+            .fold(f32::MAX, f32::min);
+        let level = (lip > lowest + POOL_MIN_DEPTH).then_some(lowest + (lip - lowest) * DIP_FILL);
+        self.pool_levels.borrow_mut().insert(first, level);
+        level
+    }
+
+    fn undug_row(&self, index: usize, lateral: f32) -> f32 {
         let amplitude = self.road_traits(index).0;
         if amplitude <= 0.0 {
             return 0.0;
         }
-        let near_structure = |offset: usize| {
-            (index.saturating_sub(2) + offset..=index + 1 + offset)
-                .any(|near| self.is_structure(near) || self.sample(near).smooth)
-        };
-        let clear = |blocked: bool| if blocked { 0.0 } else { 1.0 };
-        let amplitude = amplitude
-            * (clear(near_structure(0))
-                + (clear(near_structure(1)) - clear(near_structure(0))) * t);
-        let distance = Self::distance(index) + t * SAMPLE;
-        let track = |salt: u64| {
+        let near_structure = (index.saturating_sub(2)..=index + 2)
+            .any(|near| self.is_structure(near) || self.sample(near).smooth);
+        if near_structure || self.near_gap(index, SURFACE_GAP_CLEAR) {
+            return 0.0;
+        }
+        let distance = Self::distance(index);
+        let wave = |salt: u64| {
             (value_noise(self.seed ^ salt, distance / UNDULATION_SHORT) - 0.5)
                 * UNDULATION_SHORT_HEIGHT
                 + (value_noise(self.seed ^ salt ^ 0x77, distance / UNDULATION_LONG) - 0.5)
                     * UNDULATION_LONG_HEIGHT
         };
-        let half = self.half_width(index);
-        let across = (lateral / half * 0.5 + 0.5).clamp(0.0, 1.0);
-        amplitude * (track(0x0d1a) + (track(0x0d1b) - track(0x0d1a)) * across)
+        let (left, right) = (wave(0x0d1a), wave(0x0d1b));
+        let feature = |salt: u64, run: f32, threshold: f32, fade: f32| {
+            smooth((value_noise(self.seed ^ salt, distance / run) - threshold) / fade)
+        };
+        let level = 1.0 - (self.mud_dip(index) / DIP_DEPTH).clamp(0.0, 1.0);
+        let tilt = (value_noise(self.seed ^ 0x7117, distance / TILT_RUN) - 0.5)
+            * 2.0
+            * TILT_HEIGHT
+            * level;
+        let hump =
+            feature(0x4a3b, ROAD_HUMP_RUN, ROAD_HUMP_THRESHOLD, ROAD_HUMP_FADE) * ROAD_HUMP_HEIGHT;
+        let hump_side = value_noise(self.seed ^ 0x4a3c, distance / ROAD_HUMP_SIDE_RUN);
+        let kick = feature(0x6b1c, KICK_RUN, KICK_THRESHOLD, KICK_FADE) * KICK_HEIGHT;
+        let nodes = self.surface_nodes(index);
+        let half = nodes[4];
+        let height = |node: usize| {
+            let across = nodes[node] / half * 0.5 + 0.5;
+            let side_hump = hump
+                * if hump_side < 0.5 {
+                    1.0 - across
+                } else {
+                    across
+                };
+            let jitter = (crate::rng::hash_float(self.seed ^ 0x7a3e, index as u64, node as u64)
+                - 0.5)
+                * 2.0
+                * SURFACE_JITTER;
+            let rut = [0.0, -RUT_DEPTH, RUT_CROWN, -RUT_DEPTH, 0.0][node];
+            amplitude
+                * (left
+                    + (right - left) * across
+                    + jitter
+                    + rut
+                    + tilt * (across * 2.0 - 1.0)
+                    + side_hump
+                    + kick)
+        };
+        let lateral = lateral.clamp(-half, half);
+        let segment = nodes[1..4]
+            .iter()
+            .take_while(|&&node| node < lateral)
+            .count();
+        let (from, to) = (nodes[segment], nodes[segment + 1]);
+        let mix = ((lateral - from) / (to - from).max(1e-3)).clamp(0.0, 1.0);
+        height(segment) + (height(segment + 1) - height(segment)) * mix
+    }
+
+    #[cfg(test)]
+    pub fn surface_reach(amplitude: f32) -> f32 {
+        amplitude
+            * ((UNDULATION_SHORT_HEIGHT + UNDULATION_LONG_HEIGHT) * 0.5
+                + SURFACE_JITTER
+                + RUT_DEPTH.max(RUT_CROWN)
+                + TILT_HEIGHT
+                + ROAD_HUMP_HEIGHT
+                + KICK_HEIGHT)
     }
 
     fn relief(&self, index: usize, t: f32, lateral: f32) -> f32 {
@@ -3124,10 +3342,6 @@ impl Track {
         }
         let beyond = distance - shoulder;
         let ditch = self.ditch(index, lateral) * Self::ditch_profile(beyond);
-        let smooth = |x: f32| {
-            let x = x.clamp(0.0, 1.0);
-            x * x * (3.0 - 2.0 * x)
-        };
         let bank = self.bank(index, lateral);
         let t = (beyond / 25.0).min(1.6);
         let side_seed = self.seed ^ if lateral < 0.0 { 0x51de } else { 0x7a11 };
@@ -3141,6 +3355,7 @@ impl Track {
         let crest = (beyond - RIDGE_VERGE).max(0.0);
         height -= character.ridge
             * (RIDGE_DROP * smooth(crest / RIDGE_FALL) + crest.min(40.0) * RIDGE_SLOPE);
+        height += self.lane_bank(index, lateral) * smooth(beyond / LANE_RISE);
         height += self.snow_bank(index, lateral)
             * smooth(beyond / SNOW_BANK_RISE)
             * (1.0 - smooth((beyond - SNOW_BANK_TOP) / SNOW_BANK_FALL));
@@ -3164,13 +3379,52 @@ impl Track {
         height
     }
 
+    pub fn lane_bank(&self, index: usize, lateral: f32) -> f32 {
+        if index < DITCH_START_INDEX
+            || !matches!(
+                self.ground_at(index),
+                crate::art::Ground::Grass
+                    | crate::art::Ground::Wheat
+                    | crate::art::Ground::Leaves
+                    | crate::art::Ground::Earth
+                    | crate::art::Ground::Jungle
+            )
+            || (index.saturating_sub(2)..=index + 2).any(|near| self.is_structure(near))
+            || self.hedged(index, lateral.signum())
+        {
+            return 0.0;
+        }
+        let character = self.character(index);
+        let rugged = character.cutting
+            + character.gorge
+            + character.ridge
+            + character.ledge.abs()
+            + character.valley.abs();
+        let calm = 1.0 - smooth(rugged / 0.3);
+        let distance = Self::distance(index);
+        let side_key = if lateral < 0.0 { 0x1a4e } else { 0x1a4f };
+        let present = smooth(
+            (value_noise(self.seed ^ side_key, distance / LANE_RUN) - LANE_THRESHOLD) / LANE_FADE,
+        );
+        let height = LANE_HEIGHT.0
+            + (LANE_HEIGHT.1 - LANE_HEIGHT.0)
+                * value_noise(self.seed ^ side_key ^ 0x9, distance / LANE_VARY);
+        calm * present * height
+    }
+
     pub fn ditch(&self, index: usize, lateral: f32) -> f32 {
+        if self.lane_bank(index, lateral) > 0.0 {
+            return 0.0;
+        }
         if index < DITCH_START_INDEX
             || self.ground_at(index) == crate::art::Ground::Earth
             || self.character(index).cutting > 0.0
             || self.character(index).gorge > 0.0
         {
             return 0.0;
+        }
+        if self.hedged(index, lateral.signum()) {
+            return HEDGE_DITCH;
         }
         let side_key = if lateral < 0.0 { 0xd17c } else { 0xd17d };
         let noise = value_noise(self.seed ^ side_key, Self::distance(index) / DITCH_LENGTH);
@@ -3679,8 +3933,7 @@ mod tests {
                         tilt > 0.03 && tilt <= CAMBER_MAX,
                         "seed {seed} {index}: {tilt}"
                     );
-                    let undulation = track.road_traits(index).0
-                        * (UNDULATION_SHORT_HEIGHT + UNDULATION_LONG_HEIGHT);
+                    let undulation = Track::surface_reach(track.road_traits(index).0) * 2.0;
                     assert!(outside > inside - undulation, "seed {seed} {index}");
                 } else if track.adverse(index) > 0.99 && curvature.abs() > 0.008 {
                     adverse += 1;
@@ -3720,7 +3973,7 @@ mod tests {
             tarmac > 100 && loose > 1000 && soft > 50,
             "{tarmac} {loose} {soft}"
         );
-        assert!(biggest < 0.3, "{biggest}");
+        assert!(biggest <= Track::surface_reach(1.2) + 1e-4, "{biggest}");
     }
 
     #[test]
@@ -3964,7 +4217,7 @@ mod tests {
 
     #[test]
     fn tunnels_come_in_several_styles() {
-        let mut styles = [0; 3];
+        let mut styles = [0; 4];
         for seed in 0..20u64 {
             let mut track = Track::new(seed);
             track.ensure(5000);
@@ -3972,6 +4225,7 @@ mod tests {
                 let slot = match tunnel.style {
                     TunnelStyle::Square => 0,
                     TunnelStyle::Arched => 1,
+                    TunnelStyle::Hewn => 3,
                     TunnelStyle::Gallery(open) => {
                         let middle = (tunnel.start + tunnel.end) / 2;
                         let sample = track.sample(middle);
@@ -3985,7 +4239,7 @@ mod tests {
                         2
                     }
                 };
-                if tunnel.style == TunnelStyle::Arched {
+                if matches!(tunnel.style, TunnelStyle::Arched | TunnelStyle::Hewn) {
                     assert!(tunnel.cover >= ARCHED_COVER);
                 }
                 styles[slot] += 1;

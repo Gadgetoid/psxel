@@ -7,6 +7,7 @@ use crate::textures::{Image, FOG_BANDS};
 const UNIT_HALFWORDS: usize = 16;
 const PAGE_UNITS: usize = 4;
 const WINDOW_ALIGN: usize = 64;
+const NEUTRAL: f32 = 128.0;
 const BANDED_CLUT_AREAS: [(u16, u16, u16, u16); 2] = [(512, 480, 1024, 512), (0, 486, 512, 506)];
 const PLAIN_CLUT_AREAS: [(u16, u16, u16, u16); 1] = [(0, 506, 512, 512)];
 const WIDE_PAGES: [(u8, u8, usize); 2] = [(15, 1, 224), (15, 0, 256)];
@@ -194,7 +195,16 @@ impl SpriteSheet {
                 best = Some((first, v, waste));
             }
         }
-        let (first, v, _) = best.expect("out of sprite texture space");
+        let Some((first, v, _)) = best else {
+            let free: usize = self
+                .columns
+                .iter()
+                .map(|column| column.limit.saturating_sub(column.used))
+                .sum();
+            panic!(
+                "out of sprite texture space: {width}x{height} {depth:?}, {free} unit-rows free"
+            );
+        };
         for column in &mut self.columns[first..first + span] {
             column.used = v + height;
         }
@@ -262,7 +272,7 @@ impl SpriteSheet {
         let (page, column, row) = self.place(depth, sprite.width, sprite.height, 64);
         vram.write_texture(page, column, row, sprite.width, &sprite.indices);
         let clut = self.banded_area.allocate(sprite.palette.len());
-        write_faded(vram, clut, &sprite.palette, &sprite.indices);
+        write_faded(vram, clut, &sprite.palette);
         Image {
             u: column as u8,
             v: row as u8,
@@ -353,28 +363,22 @@ impl SpriteSheet {
     }
 }
 
-pub fn write_faded(vram: &mut Vram, clut: Clut, palette: &[Rgb], indices: &[u8]) {
-    write_banded(vram, clut, palette, indices, 0);
+pub fn write_faded(vram: &mut Vram, clut: Clut, palette: &[Rgb]) {
+    write_banded(vram, clut, palette, 0);
 }
 
-pub fn write_faded_translucent(vram: &mut Vram, clut: Clut, palette: &[Rgb], indices: &[u8]) {
-    write_banded(vram, clut, palette, indices, MASK_BIT);
+pub fn write_faded_translucent(vram: &mut Vram, clut: Clut, palette: &[Rgb]) {
+    write_banded(vram, clut, palette, MASK_BIT);
 }
 
-fn write_banded(vram: &mut Vram, clut: Clut, palette: &[Rgb], indices: &[u8], flags: u16) {
-    let mut sum = [0.0f32; 3];
-    for &index in indices {
-        let rgb = palette.get(index as usize).copied().unwrap_or_default();
-        (0..3).for_each(|c| sum[c] += rgb[c] as f32);
-    }
-    let average = sum.map(|c| c / indices.len().max(1) as f32);
+fn write_banded(vram: &mut Vram, clut: Clut, palette: &[Rgb], flags: u16) {
     for (band, amount) in FOG_BANDS.iter().enumerate() {
         let colors: Vec<u16> =
             palette
                 .iter()
                 .map(|rgb| {
                     opaque([0, 1, 2].map(|c| {
-                        (rgb[c] as f32 + (average[c] - rgb[c] as f32) * amount).round() as u8
+                        (rgb[c] as f32 + (NEUTRAL - rgb[c] as f32) * amount).round() as u8
                     })) | flags
                 })
                 .collect();

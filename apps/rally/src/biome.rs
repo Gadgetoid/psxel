@@ -56,6 +56,20 @@ impl Prop {
         }
     }
 
+    pub fn trunk_radius(self, scale: f32) -> Option<f32> {
+        let radius = match self {
+            Self::Fir | Self::SnowFir | Self::Pine | Self::BareTree => 0.35,
+            Self::Broadleaf | Self::AutumnTree | Self::Rainforest => 0.45,
+            Self::Kapok => 0.7,
+            Self::Joshua => 0.35,
+            Self::Cactus => 0.3,
+            Self::Rock | Self::SnowRock => 1.0,
+            Self::Boulder => 1.1,
+            _ => return None,
+        };
+        Some(radius * scale)
+    }
+
     pub fn is_tree(self) -> bool {
         matches!(
             self,

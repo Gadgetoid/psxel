@@ -19,6 +19,8 @@ const TILE: f32 = 64.0;
 const DEEP: f32 = 1.8;
 const WATER_SHADE: f32 = 0.65;
 const SHALLOW_WATER: Rgb = [70, 110, 105];
+const MUDDY_WATER: Rgb = [92, 80, 62];
+const MUDDY_SHINE: f32 = 0.45;
 const DEEP_WATER: Rgb = [16, 44, 66];
 const FOAM: Rgb = [250, 252, 250];
 const FOAM_GLOW: f32 = 1.5;
@@ -63,6 +65,7 @@ pub struct Waters {
     ice_tint: Rgb,
     water_average: Rgb,
     shallow: Rgb,
+    muddy: Rgb,
     deep: Rgb,
     foam: Rgb,
     ice_color: Rgb,
@@ -95,12 +98,13 @@ impl Waters {
             (FOAM[c] as f32 * light.min(1.0) * FOAM_GLOW * 0.5).min(255.0) as u8
         });
         Self {
-            water_tint: fog_tint_from(water_average, lighting.fog),
+            water_tint: lighting.fog,
             ice_tint: fog_tint_from(average(&ice), lighting.fog),
             water,
             ice,
             water_average,
             shallow: tone(SHALLOW_WATER),
+            muddy: scale_rgb(lerp_rgb(MUDDY_WATER, shine, MUDDY_SHINE), WATER_SHADE),
             deep: tone(DEEP_WATER),
             foam,
             ice_color,
@@ -316,7 +320,11 @@ impl Waters {
     }
 
     fn liquid_color(&self, corner: &Corner, water: WaterPoint, depth: f32) -> Rgb {
-        let color = lerp_rgb(self.shallow, self.deep, (depth / DEEP).clamp(0.0, 1.0));
+        let color = if water.muddy {
+            self.muddy
+        } else {
+            lerp_rgb(self.shallow, self.deep, (depth / DEEP).clamp(0.0, 1.0))
+        };
         let color = if water.still {
             let swell = value_noise_2d(
                 0x5717,

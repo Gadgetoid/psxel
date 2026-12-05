@@ -74,6 +74,7 @@ pub struct Art {
     pub snow_ground: Image,
     pub earth: Image,
     pub stone_wall: Image,
+    pub hedge: Image,
     pub tunnel_wall: Image,
     pub riverbed: Image,
     pub desert_wall: Image,
@@ -84,7 +85,6 @@ pub struct Art {
     pub road_single: Image,
     pub verge_dirt: Image,
     pub water: Image,
-    pub road_snow_single: Image,
     pub barrier: Image,
     pub ice: Image,
     pub rock_texture: Image,
@@ -92,8 +92,11 @@ pub struct Art {
     pub rockface: Vec<Image>,
     pub bark: Vec<Image>,
     pub foliage: Image,
+    pub house_walls: Vec<Image>,
+    pub house_roofs: Vec<Image>,
+    pub doors: Vec<Image>,
+    pub windows: Vec<Image>,
     pub temple_stone: Image,
-    pub canopy: Image,
     pub horizon_forest: Image,
     pub horizon_farmland: Image,
     pub horizon_mesas: Image,
@@ -130,14 +133,17 @@ impl Art {
             "road_sand_2",
             "road_sand_3"
         );
-        let snow_road = faded_family!(
-            sheet,
-            vram,
-            "road_snow_0",
-            "road_snow_1",
-            "road_snow_2",
-            "road_snow_3"
-        );
+        let snow_road = vec![
+            sheet.add_faded(vram, sprite!("road_snow_1")),
+            crate::blend::bake_between(
+                &mut sheet,
+                vram,
+                sprite!("road_snow_1"),
+                sprite!("road_snow_single"),
+                0x5e0,
+            ),
+            sheet.add_faded(vram, sprite!("road_snow_single")),
+        ];
         let mud = faded_family!(sheet, vram, "road_mud_0", "road_mud_1");
         let grass = sheet.add_faded(vram, sprite!("ground_grass"));
         let wheat = sheet.add_faded(vram, sprite!("ground_wheat"));
@@ -145,6 +151,7 @@ impl Art {
         let snow_ground = sheet.add_faded(vram, sprite!("ground_snow"));
         let earth = sheet.add_faded(vram, sprite!("ground_earth"));
         let stone_wall = sheet.add_faded(vram, sprite!("wall_stone"));
+        let hedge = sheet.add_faded(vram, sprite!("hedge"));
         let tunnel_wall = sheet.add_faded(vram, sprite!("wall_tunnel"));
         let riverbed = sheet.add_faded(vram, sprite!("ground_riverbed"));
         let desert_wall = sheet.add_faded(vram, sprite!("wall_desert"));
@@ -163,8 +170,7 @@ impl Art {
             WATER_SIZE,
             &indices,
         );
-        write_faded_translucent(vram, water.texture.clut, &palette, &indices);
-        let road_snow_single = sheet.add_faded(vram, sprite!("road_snow_single"));
+        write_faded_translucent(vram, water.texture.clut, &palette);
         let barrier = sheet.add_faded(vram, sprite!("barrier"));
         let ice = sheet.add(vram, sprite!("ice"), false);
         let rock_texture = sheet.add_faded(vram, sprite!("rock_texture"));
@@ -172,8 +178,11 @@ impl Art {
         let rockface = faded_family!(sheet, vram, "rockface_0", "jungle_rock_0", "jungle_rock_1");
         let bark = faded_family!(sheet, vram, "bark_0", "bark_1");
         let foliage = sheet.add_faded(vram, sprite!("foliage"));
+        let house_walls = faded_family!(sheet, vram, "wall_sandstone", "wall_brick");
+        let house_roofs = faded_family!(sheet, vram, "roof_tile", "roof_slate", "roof_moss");
+        let doors = family!(sheet, vram, true, "door_0", "door_1");
+        let windows = family!(sheet, vram, true, "window_0", "window_1");
         let temple_stone = sheet.add_faded(vram, sprite!("temple_stone_0"));
-        let canopy = sheet.add_faded(vram, sprite!("canopy"));
         let cliff_desert = vec![
             sheet.add_faded(vram, sprite!("cliff_desert_0")),
             sheet.add_faded(vram, sprite!("cliff_desert_1")),
@@ -282,7 +291,7 @@ impl Art {
                     (Road::Gravel, sprite!("road_gravel_0")),
                     (Road::Tarmac, sprite!("road_tarmac_0")),
                     (Road::Sand, sprite!("road_sand_0")),
-                    (Road::Snow, sprite!("road_snow_0")),
+                    (Road::Snow, sprite!("road_snow_1")),
                     (Road::Mud, sprite!("road_mud_0")),
                 ],
                 desert_cliff: sprite!("cliff_desert_0"),
@@ -327,6 +336,7 @@ impl Art {
             snow_ground,
             earth,
             stone_wall,
+            hedge,
             tunnel_wall,
             riverbed,
             desert_wall,
@@ -337,7 +347,6 @@ impl Art {
             road_single,
             verge_dirt,
             water,
-            road_snow_single,
             barrier,
             ice,
             rock_texture,
@@ -345,8 +354,11 @@ impl Art {
             rockface,
             bark,
             foliage,
+            house_walls,
+            house_roofs,
+            doors,
+            windows,
             temple_stone,
-            canopy,
             horizon_forest,
             horizon_farmland,
             horizon_mesas,

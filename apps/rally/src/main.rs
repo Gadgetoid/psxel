@@ -2,6 +2,7 @@ mod art;
 mod biome;
 mod blend;
 mod car;
+mod codriver;
 mod daytime;
 mod dial;
 mod font;
@@ -23,7 +24,7 @@ mod water;
 mod weather;
 mod world;
 
-use psxel_engine::{Framebuffer, Game, Input, Key};
+use psxel_engine::{Display, Framebuffer, Game, Input, Key};
 use psxel_soft::{draw_all, fill_rect, DrawEnv};
 use psxel_vram::Vram;
 
@@ -90,6 +91,43 @@ const MODES: [(Mode, &str); 2] = [
 ];
 const MENU_Y: i16 = 104;
 const MENU_SPACING: i16 = 22;
+const NOTICE: f32 = 1.5;
+const SPRAY_COLOR: [u8; 3] = [205, 220, 230];
+const MIST_CAP: f32 = 1.2;
+const MIST_DEPTH: f32 = 0.05;
+const SPRAY_BURST: f32 = 1.2;
+const SPRAY_TRAIL: f32 = 0.12;
+const SPRAY_CARRY: f32 = 0.6;
+const SPRAY_WIDE: f32 = 0.22;
+const SPRAY_RISE: f32 = 2.5;
+const SPRAY_LIFT: f32 = 0.12;
+const PUDDLE_SPLASH: f32 = 0.4;
+const GEAR_TOP: f32 = 7.5 / 57.0;
+const GEAR_STEP: f32 = 0.75;
+const SHIFT_UP: f32 = 7.2;
+const SHIFT_DOWN: f32 = 3.8;
+const SHIFT_DOWN_BRAKING: f32 = 5.0;
+const REV_LIMIT: f32 = 7.7;
+const IDLE_RPM: f32 = 0.9;
+const CLUTCH_REVS: f32 = 3.2;
+const CLUTCH_SPEED: f32 = 3.0;
+const RPM_SLEW: f32 = 22.0;
+const BLIP_HOLD: f32 = 0.35;
+const BLIP_RISE: f32 = 0.05;
+const BLIP_SLEW: f32 = 40.0;
+const SOLID_REACH: f32 = 4.0;
+const UPTURNED_RESET: f32 = 1.5;
+const REAR_TAIL: f32 = 0.3;
+const REAR_BRAKING: f32 = 1.0;
+const CLOD_SOFTNESS: f32 = 0.3;
+const CLOD_MUD: [u8; 3] = [74, 56, 40];
+const CLOD_SNOW: [u8; 3] = [215, 225, 235];
+const CLOD_RATE: f32 = 0.05;
+const CLOD_SPIN: f32 = 2.0;
+const CLOD_FLING: f32 = 3.0;
+const CLOD_CARRY: f32 = 0.45;
+const CLOD_RISE: f32 = 3.5;
+const NOTICE_Y: (i16, i16) = (165, 112);
 
 #[derive(Clone, Copy, PartialEq)]
 enum State {
@@ -150,7 +188,12 @@ struct Rally {
     headlight_override: Option<bool>,
     sound: sound::SoundSystem,
     last_throttle: f32,
+    gear: usize,
+    rpm: f32,
+    blip: f32,
     hide_hud: bool,
+    notice: (f32, &'static str),
+    crt: bool,
     menu_selection: usize,
     menu_latch: bool,
     livery_index: usize,
@@ -257,7 +300,12 @@ impl Rally {
             headlight_override: None,
             sound: sound::SoundSystem::default(),
             last_throttle: 0.0,
+            gear: 0,
+            rpm: IDLE_RPM,
+            blip: 0.0,
             hide_hud: false,
+            notice: (0.0, ""),
+            crt: matches!(psxel_engine::option("crt").as_deref(), Some("1" | "on")),
             menu_selection: 0,
             menu_latch: false,
             livery_index,
@@ -462,7 +510,12 @@ impl Rally {
     }
 
     fn race_update(&mut self) {
-        let events = self.car.update(self.controls, &mut self.track);
+        let mut events = self.car.update(self.controls, &mut self.track);
+        let solids =
+            self.world
+                .landscape
+                .solid_near(&self.track, self.car.x, self.car.z, SOLID_REACH);
+        events.impact = events.impact.max(self.car.collide_with_solids(&solids));
         let road_y = self.track.sample(self.car.index).y;
         if self.track.near_gap(self.car.index, 3)
             && (self.car.y < road_y - CANYON_FALL && !self.car.airborne
@@ -538,15 +591,75 @@ impl Rally {
             }
         }
 
+        let ground = self.track.ground_at(self.car.index);
+        let churned = rough || self.car.softness > CLOD_SOFTNESS;
+        if churned && !self.car.airborne && speed.abs() > 3.0 {
+            let color = match ground {
+                art::Ground::Snow => CLOD_SNOW,
+                art::Ground::Earth => scale_rgb(dust, 0.8),
+                _ if self.car.wet => scale_rgb(CLOD_MUD, 0.75),
+                _ => CLOD_MUD,
+            };
+            let spin = (self.controls.throttle - 0.4).max(0.0) * CLOD_SPIN;
+            let amount = speed.abs() * CLOD_RATE + spin + events.sliding * 0.3;
+            let (fx, fz) = self.car.forward();
+            let (rx, rz) = self.car.right();
+            let fling = CLOD_FLING + spin;
+            let thrown = [
+                self.car.velocity.0 * CLOD_CARRY - fx * fling,
+                CLOD_RISE,
+                self.car.velocity.1 * CLOD_CARRY - fz * fling,
+            ];
+            for side in [-0.7f32, 0.7] {
+                let position = [
+                    self.car.x - fx * 1.3 + rx * side,
+                    self.car.y,
+                    self.car.z - fz * 1.3 + rz * side,
+                ];
+                self.world
+                    .spawn_clods(position, thrown, color, amount * 0.5);
+            }
+        }
+
         let spray = biome::lerp_rgb(
             self.track.biomes.color(distance, |b| b.sky_horizon),
             [235, 240, 245],
             0.5,
         );
+        let ploughing = self.car.water_depth > 0.05 && speed.abs() > 4.0;
+        if (events.splash > 2.0 || ploughing) && !self.car.airborne {
+            let burst = if events.splash > 2.0 {
+                events.splash * SPRAY_BURST
+            } else {
+                speed.abs() * SPRAY_TRAIL * (1.0 + self.car.water_depth * 4.0)
+            };
+            let (fx, fz) = self.car.forward();
+            let (rx, rz) = self.car.right();
+            let pace = speed.abs();
+            for side in [-1.0f32, 1.0] {
+                let position = [
+                    self.car.x + fx * 1.0 + rx * side * 0.9,
+                    self.car.y,
+                    self.car.z + fz * 1.0 + rz * side * 0.9,
+                ];
+                let thrown = [
+                    self.car.velocity.0 * SPRAY_CARRY + rx * side * pace * SPRAY_WIDE,
+                    SPRAY_RISE + pace * SPRAY_LIFT,
+                    self.car.velocity.1 * SPRAY_CARRY + rz * side * pace * SPRAY_WIDE,
+                ];
+                self.world
+                    .spawn_clods(position, thrown, SPRAY_COLOR, burst * 0.5);
+            }
+        }
         if events.splash > 2.0 {
             self.sound.trigger(
                 sound::Effect::Splash,
-                (events.splash / 18.0).min(1.0),
+                (events.splash / 18.0).min(1.0)
+                    * if self.car.water_depth > 0.05 {
+                        1.0
+                    } else {
+                        PUDDLE_SPLASH
+                    },
                 0.9 + (self.frame % 5) as f32 * 0.05,
             );
         }
@@ -554,11 +667,12 @@ impl Rally {
             self.sound
                 .trigger(sound::Effect::Splash, (speed.abs() / 40.0).min(0.6), 1.1);
         }
-        if self.car.wet && speed.abs() > 3.0 {
+        if self.car.wet && speed.abs() > 3.0 && self.car.water_depth <= MIST_DEPTH {
             let (fx, fz) = self.car.forward();
             let (rx, rz) = self.car.right();
-            let amount =
-                speed.abs() * 0.05 * (1.0 + self.car.water_depth * 6.0) + events.splash * 0.15;
+            let amount = (speed.abs() * 0.05 * (1.0 + self.car.water_depth * 2.0)
+                + events.splash * 0.08)
+                .min(MIST_CAP);
             for side in [-0.8f32, 0.8] {
                 let position = [
                     self.car.x + fx * 1.2 + rx * side,
@@ -610,7 +724,8 @@ impl Rally {
             if Track::distance(note.start) - distance < call_distance {
                 self.called += 1;
                 self.fresh_call = 0.6;
-                self.sound.trigger(sound::Effect::Call, 0.5, 1.0);
+                self.sound
+                    .say(codriver::words(note), codriver::tier(speed.abs(), note));
             } else {
                 break;
             }
@@ -695,15 +810,49 @@ impl Rally {
     }
 
     fn engine_rpm(&self) -> f32 {
-        let speed = self.car.speed();
-        let gear_position = speed.abs() / 52.0 * 5.0;
-        if speed.abs() < 0.5 {
-            1.0 + self.controls.throttle.max(0.0) * 3.0
-        } else if gear_position >= 5.0 {
-            7.5
-        } else {
-            2.2 + gear_position.fract() * 5.3
+        self.rpm
+    }
+
+    fn update_gearbox(&mut self) {
+        let speed = self.car.speed().abs();
+        let throttle = self.controls.throttle;
+        let at = |gear: usize| speed * GEAR_TOP / GEAR_STEP.powi(4 - gear as i32);
+        if self.gear < 4
+            && at(self.gear) > SHIFT_UP
+            && (throttle > 0.2 || at(self.gear) > REV_LIMIT)
+        {
+            self.gear += 1;
+        } else if self.gear > 0 {
+            let floor = if throttle < -0.1 {
+                SHIFT_DOWN_BRAKING
+            } else {
+                SHIFT_DOWN
+            };
+            if at(self.gear) < floor {
+                self.gear -= 1;
+                if throttle < 0.2 {
+                    self.blip = BLIP_HOLD;
+                }
+            }
         }
+        self.blip = (self.blip - DT).max(0.0);
+        let clutch = IDLE_RPM + throttle.max(0.0) * CLUTCH_REVS;
+        let mut target = at(self.gear).max(if speed < CLUTCH_SPEED {
+            clutch
+        } else {
+            IDLE_RPM
+        });
+        if self.car.airborne || self.car.overturned() {
+            target = target.max(IDLE_RPM + throttle.max(0.0) * (REV_LIMIT - IDLE_RPM));
+        }
+        let lift = if self.blip > 0.0 {
+            1.0 + BLIP_RISE
+        } else {
+            1.0
+        };
+        let target = (target * lift).min(REV_LIMIT);
+        let slew = if self.blip > 0.0 { BLIP_SLEW } else { RPM_SLEW };
+        self.rpm += (target - self.rpm).clamp(-slew * DT, slew * DT);
     }
 
     fn reverb(&self, biome: &biome::Biome) -> f32 {
@@ -775,6 +924,11 @@ impl Rally {
             z: self.car.z,
             forward: self.car.forward(),
             strength: 1.0 - phase.daylight * 0.7,
+            rear: if self.controls.throttle < -0.1 || self.controls.handbrake {
+                REAR_BRAKING
+            } else {
+                REAR_TAIL
+            },
         });
         let conditions = self.conditions(distance);
         let cloud = conditions.overcast;
@@ -834,6 +988,7 @@ impl Rally {
             sky_top: flash(sky.top, 0.6),
             sky_horizon: flash(sky.horizon, 0.6),
             daylight: phase.daylight,
+            warmth: phase.warmth * (1.0 - cloud * 0.8),
             headlight,
         }
     }
@@ -860,6 +1015,14 @@ impl Rally {
             overlay: &mut self.renderer.overlay,
             atlas: &self.atlas,
         };
+        if self.notice.0 > 0.0 {
+            let label = self.notice.1;
+            if self.state == State::Title {
+                hud.centered(NOTICE_Y.0, label, WHITE, Size::Small);
+            } else {
+                hud.centered(NOTICE_Y.1, label, WHITE, Size::Large);
+            }
+        }
         match self.state {
             State::Title => {
                 hud.centered(28, "PSX RALLY", YELLOW, Size::Huge);
@@ -979,11 +1142,10 @@ impl Rally {
         );
 
         let speed = self.car.speed();
-        let gear_position = speed.abs() / 52.0 * 5.0;
         let gear = if speed < -0.5 {
             "R".to_string()
         } else {
-            ((gear_position as i32).clamp(0, 4) + 1).to_string()
+            (self.gear + 1).to_string()
         };
         let rpm = rpm_for_hud;
         hud.tachometer(
@@ -1045,6 +1207,13 @@ impl Rally {
 }
 
 impl Game for Rally {
+    fn display(&self) -> Display {
+        Display {
+            crt: self.crt,
+            frame_limit: None,
+        }
+    }
+
     fn audio(&mut self, audio: &mut psxel_engine::Audio) {
         let distance = self.car.distance();
         let (a, b, t) = self.track.biomes.at(distance);
@@ -1085,6 +1254,7 @@ impl Game for Rally {
             rhythm: self.sustain,
             reverb: self.reverb(biome),
             engine_volume: if racing { 1.0 } else { 0.5 },
+            blip: (self.blip / BLIP_HOLD).min(1.0),
             jungle,
             birds: jungle * daytime::phase(self.clock).daylight,
             stream,
@@ -1095,6 +1265,7 @@ impl Game for Rally {
 
     fn update(&mut self, input: &Input) {
         self.frame = self.frame.wrapping_add(1);
+        self.update_gearbox();
         self.marks.record(
             &self.car,
             &self.track,
@@ -1114,8 +1285,14 @@ impl Game for Rally {
         if input.just_pressed(Key::F5) || input.pad_pressed(psxel_engine::Gamepad::SELECT) {
             self.hide_hud = !self.hide_hud;
         }
+        self.notice.0 = (self.notice.0 - DT).max(0.0);
         if input.just_pressed(Key::KeyM) {
-            self.sound.muted = !self.sound.muted;
+            self.sound.mode = self.sound.mode.next();
+            self.notice = (NOTICE, self.sound.mode.label());
+        }
+        if input.just_pressed(Key::KeyV) {
+            self.crt = !self.crt;
+            self.notice = (NOTICE, if self.crt { "CRT ON" } else { "CRT OFF" });
         }
         self.pad_info = input
             .gamepad
@@ -1133,9 +1310,6 @@ impl Game for Rally {
         }
         if input.just_pressed(Key::KeyT) {
             self.clock = (self.clock + 0.125).rem_euclid(1.0);
-        }
-        if input.just_pressed(Key::KeyN) {
-            self.sound.music = !self.sound.music;
         }
         if input.just_pressed(Key::F4) {
             self.autopilot = !self.autopilot;
@@ -1194,21 +1368,22 @@ impl Game for Rally {
                     self.menu_selection = (self.menu_selection + 1) % MODES.len();
                     self.sound.trigger(sound::Effect::Call, 0.3, 1.5);
                 }
-                if input.tapped {
-                    if let Some(drag) = input.drag {
-                        let (_, y) = input.to_frame(drag.start, SCREEN_WIDTH as u32);
-                        let row = (y as i16 - MENU_Y + 4).div_euclid(MENU_SPACING);
-                        if (0..MODES.len() as i16).contains(&row) {
-                            self.menu_selection = row as usize;
-                        }
-                    }
+                let tapped_mode = input.drag.filter(|_| input.tapped).and_then(|drag| {
+                    let (x, y) = input.to_frame(drag.start, SCREEN_WIDTH as u32);
+                    let row = (y as i16 - MENU_Y + 4).div_euclid(MENU_SPACING);
+                    let (_, label) = MODES.get(usize::try_from(row).ok()?)?;
+                    let half = hud::text_width(&format!("> {label} <"), Size::Large) / 2;
+                    ((x as i16 - SCREEN_WIDTH as i16 / 2).abs() <= half).then_some(row as usize)
+                });
+                if let Some(row) = tapped_mode {
+                    self.menu_selection = row;
                 }
-                let on_livery_row = input.tapped
-                    && input.drag.is_some_and(|drag| {
-                        let (_, y) = input.to_frame(drag.start, SCREEN_WIDTH as u32);
-                        (y as i16 - MENU_Y + 4).div_euclid(MENU_SPACING) == MODES.len() as i16
-                    });
-                if confirm && !on_livery_row {
+                let confirmed = if input.tapped {
+                    tapped_mode.is_some()
+                } else {
+                    confirm
+                };
+                if confirmed {
                     self.mode = MODES[self.menu_selection].0;
                     self.restart(self.seed);
                     self.state = State::Countdown(3.0);
@@ -1219,6 +1394,7 @@ impl Game for Rally {
                 let remaining = remaining - DT;
                 self.controls.steer = 0.0;
                 self.controls.throttle = 0.0;
+                self.controls.handbrake = true;
                 self.car.update(self.controls, &mut self.track);
                 self.state = if remaining <= -0.4 {
                     State::Racing
@@ -1235,6 +1411,7 @@ impl Game for Rally {
                 if input.just_pressed(Key::KeyR)
                     || input.pad_pressed(psxel_engine::Gamepad::Y)
                     || tapped_reset
+                    || self.car.upturned > UPTURNED_RESET
                 {
                     self.car.reset_to_track(&self.track);
                     self.camera_heading = self.car.heading;
@@ -1619,6 +1796,47 @@ mod tests {
         }
         let (_, _, lateral) = track.locate(car.x, car.z, index);
         assert!(lateral * side < wall.abs(), "{lateral} {wall}");
+    }
+
+    #[test]
+    fn scattered_trees_are_solid() {
+        let mut track = Track::new(2);
+        track.ensure(1200);
+        let landscape = crate::landscape::Landscape::default();
+        let (tx, tz, radius, index) = (200..1100)
+            .step_by(5)
+            .find_map(|index| {
+                let sample = track.sample(index);
+                let (x, z) = sample.offset(track.shoulder(index) + 12.0);
+                landscape
+                    .solid_near(&track, x, z, 6.0)
+                    .into_iter()
+                    .find(|&(_, _, radius)| radius < 0.8)
+                    .map(|(sx, sz, radius)| (sx, sz, radius, index))
+            })
+            .expect("a tree near the road");
+        let mut car = Car::new(&track);
+        let (start_x, start_z) = (tx - 12.0, tz);
+        car.x = start_x;
+        car.z = start_z;
+        car.index = index;
+        car.y = track.terrain(start_x, start_z).height;
+        car.heading = std::f32::consts::FRAC_PI_2;
+        car.velocity = (car.forward().0 * 16.0, car.forward().1 * 16.0);
+        let controls = Controls {
+            throttle: 1.0,
+            steer: 0.0,
+            handbrake: false,
+        };
+        let mut closest = f32::MAX;
+        for _ in 0..90 {
+            car.update(controls, &mut track);
+            let solids = landscape.solid_near(&track, car.x, car.z, 4.0);
+            car.collide_with_solids(&solids);
+            closest = closest.min((car.x - tx).hypot(car.z - tz));
+        }
+        assert!(car.x < tx, "drove through the tree: {} vs {tx}", car.x);
+        assert!(closest >= radius, "{closest} {radius}");
     }
 
     #[test]

@@ -3,15 +3,15 @@ use psxel_prim::Texture;
 
 use crate::biome::Rgb;
 use crate::livery::{CarAtlas, BODY_FRONT, BODY_REAR};
-use crate::render::{angle, world_to_psx, Point, Renderer, Surface};
+use crate::render::{angle, units, world_to_psx, Point, Renderer, Surface};
 use crate::textures::Image;
 use crate::track::{Track, STRUCTURE_KERB};
 
 pub const DT: f32 = 1.0 / 60.0;
 const GRAVITY: f32 = 18.0;
 const PAVED_GRIP: f32 = 1.0;
-const TOP_SPEED: f32 = 52.0;
-const ACCELERATION: f32 = 14.0;
+const TOP_SPEED: f32 = 62.0;
+const ACCELERATION: f32 = 15.5;
 const BRAKING: f32 = 26.0;
 const WHEELBASE: f32 = 2.6;
 const MAX_STEER: f32 = 0.55;
@@ -26,6 +26,7 @@ const LAUNCH_G: f32 = 1.4;
 const LAUNCH_SPEED: f32 = 8.0;
 const ICE_GRIP: f32 = 0.35;
 const HANDBRAKE_BRAKING: f32 = 2.5;
+const HANDBRAKE_HOLD: f32 = 0.6;
 const HANDBRAKE_REAR_GRIP: f32 = 0.2;
 const HANDBRAKE_LIMIT: f32 = 1.8;
 const HANDBRAKE_SWING: f32 = 1.6;
@@ -121,6 +122,10 @@ pub struct Car {
     pub rattle: f32,
     pub softness: f32,
     rattle_phase: f32,
+    pub tumble: f32,
+    tumble_rate: f32,
+    pub upturned: f32,
+    roll_trend: f32,
 }
 
 impl Car {
@@ -159,6 +164,10 @@ impl Car {
             rattle: 0.0,
             softness: 0.0,
             rattle_phase: 0.0,
+            tumble: 0.0,
+            tumble_rate: 0.0,
+            upturned: 0.0,
+            roll_trend: 0.0,
         }
     }
 
@@ -181,6 +190,16 @@ impl Car {
         self.steer = 0.0;
         self.pitch = 0.0;
         self.roll = 0.0;
+        self.slope_pitch = 0.0;
+        self.slope_roll = 0.0;
+        self.roll_trend = 0.0;
+        self.suspension = 0.0;
+        self.suspension_pitch = 0.0;
+        self.heave_velocity = 0.0;
+        self.slide = 0.0;
+        self.tumble = 0.0;
+        self.tumble_rate = 0.0;
+        self.upturned = 0.0;
         self.airborne = true;
         self.index = index;
         self.previous_ground = sample.y;
@@ -209,6 +228,37 @@ impl Car {
         let keep = 1.0 - WALL_SCRUB * (into / speed.max(1.0));
         self.velocity.0 *= keep;
         self.velocity.1 *= keep;
+    }
+
+    pub fn collide_with_solids(&mut self, solids: &[(f32, f32, f32)]) -> f32 {
+        let mut impact = 0.0f32;
+        for &(sx, sz, radius) in solids {
+            for offset in [-SOLID_CIRCLE_OFFSET, SOLID_CIRCLE_OFFSET] {
+                let (fx, fz) = self.forward();
+                let (cx, cz) = (self.x + fx * offset, self.z + fz * offset);
+                let (dx, dz) = (cx - sx, cz - sz);
+                let distance = dx.hypot(dz).max(1e-3);
+                let overlap = SOLID_CIRCLE_RADIUS + radius - distance;
+                if overlap <= 0.0 {
+                    continue;
+                }
+                let normal = (dx / distance, dz / distance);
+                self.x += normal.0 * overlap;
+                self.z += normal.1 * overlap;
+                let into = self.velocity.0 * normal.0 + self.velocity.1 * normal.1;
+                if into >= 0.0 {
+                    continue;
+                }
+                self.velocity.0 -= normal.0 * into * (1.0 + SOLID_BOUNCE);
+                self.velocity.1 -= normal.1 * into * (1.0 + SOLID_BOUNCE);
+                let (rx, rz) = self.right();
+                let side = normal.0 * rx + normal.1 * rz;
+                self.yaw_rate += offset.signum() * side * -into * SOLID_SPIN;
+                self.tumble_rate += side * -into * SOLID_TRIP;
+                impact = impact.max(-into);
+            }
+        }
+        impact
     }
 
     fn collide_with_walls(&mut self, track: &Track, events: &mut Events) {
@@ -279,8 +329,25 @@ impl Car {
         (self.index as f32 + self.along) * crate::track::SAMPLE
     }
 
+    pub fn overturned(&self) -> bool {
+        Self::wrapped(self.tumble).abs() > TUMBLE_TIP
+    }
+
+    fn wrapped(angle: f32) -> f32 {
+        (angle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
+    }
+
+    fn tumble_lift(angle: f32) -> f32 {
+        TUMBLE_HALF_WIDTH * angle.sin().abs() + TUMBLE_HALF_HEIGHT * angle.cos().abs()
+    }
+
     pub fn update(&mut self, controls: Controls, track: &mut Track) -> Events {
         let mut events = Events::default();
+        let controls = if self.overturned() && !self.airborne {
+            Controls::default()
+        } else {
+            controls
+        };
         track.ensure(self.index + 120);
         let (index, along, _) = track.locate(self.x, self.z, self.index);
         let surface_road = track.surface(self.x, self.z, self.y).1;
@@ -401,6 +468,7 @@ impl Car {
         let (rx, rz) = self.right();
         let mut forward_speed = self.velocity.0 * fx + self.velocity.1 * fz;
         let mut lateral_speed = self.velocity.0 * rx + self.velocity.1 * rz;
+        let mut scrub = 0.0;
 
         if !self.airborne {
             if controls.throttle > 0.0 {
@@ -420,7 +488,8 @@ impl Car {
                 }
             }
             if controls.handbrake {
-                forward_speed -= forward_speed.signum() * HANDBRAKE_BRAKING * DT;
+                forward_speed -=
+                    forward_speed.signum() * (HANDBRAKE_BRAKING * DT).min(forward_speed.abs());
             }
             forward_speed -= forward_speed * forward_speed.abs() * 0.0016 * DT;
             forward_speed -=
@@ -454,6 +523,7 @@ impl Car {
             self.slide = lateral_speed.abs();
             let scrubbed = lateral_speed * lateral_decay;
             lateral_speed -= scrubbed;
+            scrub = scrubbed;
             if power_slide && self.drifting && forward_speed > 0.0 {
                 forward_speed += scrubbed.abs() * DRIFT_CARRY;
             }
@@ -525,6 +595,9 @@ impl Car {
             forward_speed -= GRAVITY * self.slope_pitch.sin() * DT;
             let steep = ((self.slope_roll.abs() - SLIP_ROLL) / SLIP_RANGE).clamp(0.0, 1.0);
             lateral_speed += GRAVITY * self.slope_roll.sin() * (SIDE_PULL + steep) * DT;
+            if controls.handbrake && forward_speed.abs() < HANDBRAKE_HOLD {
+                forward_speed = 0.0;
+            }
         }
         let carry = if self.airborne {
             1.0
@@ -537,6 +610,14 @@ impl Car {
             fx * forward_speed + rx * lateral_speed * carry,
             fz * forward_speed + rz * lateral_speed * carry,
         );
+        if !self.airborne && !self.overturned() {
+            let bite = match self.ground {
+                Ground::Road => TRIP_BITE.0,
+                Ground::Shoulder => TRIP_BITE.1,
+                Ground::Rough => TRIP_BITE.2,
+            } + self.softness * TRIP_SOFT;
+            self.tumble_rate += scrub * bite * TRIP_GAIN;
+        }
         self.heading += self.yaw_rate * DT;
         self.x += self.velocity.0 * DT;
         self.z += self.velocity.1 * DT;
@@ -591,6 +672,10 @@ impl Car {
             self.y += self.vertical_speed * DT;
             if self.y <= ground {
                 events.landed = -self.vertical_speed;
+                if self.overturned() {
+                    events.impact = events.impact.max(self.velocity.0.hypot(self.velocity.1));
+                    self.tumble_rate *= TUMBLE_LANDING;
+                }
                 self.heave_velocity += (-self.vertical_speed * 0.18).min(2.5);
                 self.y = ground;
                 self.airborne = false;
@@ -602,6 +687,7 @@ impl Car {
                 && forward_speed > LAUNCH_SPEED
             {
                 self.airborne = true;
+                self.tumble_rate += (self.roll_trend * LAUNCH_ROLL).clamp(-LAUNCH_MAX, LAUNCH_MAX);
                 self.vertical_speed -= GRAVITY * DT;
                 self.y += self.vertical_speed * DT;
             } else {
@@ -613,6 +699,7 @@ impl Car {
             }
         }
         self.previous_ground = ground;
+        self.tumble_step(&mut events);
 
         let target_pitch = if self.airborne {
             self.pitch * 0.98 - 0.002
@@ -630,7 +717,10 @@ impl Car {
         self.roll += (target_roll - self.roll) * 0.2;
         if !self.airborne {
             self.slope_pitch += (slope_pitch - self.slope_pitch) * 0.3;
-            self.slope_roll += (slope_roll.clamp(-MAX_ROLL, MAX_ROLL) - self.slope_roll) * 0.3;
+            let settled =
+                self.slope_roll + (slope_roll.clamp(-MAX_ROLL, MAX_ROLL) - self.slope_roll) * 0.3;
+            self.roll_trend += ((settled - self.slope_roll) / DT - self.roll_trend) * 0.3;
+            self.slope_roll = settled;
         }
         self.suspension_pitch += ((controls.throttle.max(0.0) * 0.03
             - controls.throttle.min(0.0) * -0.05)
@@ -642,14 +732,67 @@ impl Car {
         events
     }
 
+    fn tumble_step(&mut self, events: &mut Events) {
+        let before = Self::wrapped(self.tumble);
+        if !self.airborne {
+            let (sin, cos) = before.sin_cos();
+            let face = |value: f32| (value / TUMBLE_FACE).clamp(-1.0, 1.0);
+            let slope = TUMBLE_HALF_WIDTH * cos * face(sin) - TUMBLE_HALF_HEIGHT * sin * face(cos);
+            self.tumble_rate -= TUMBLE_GRAVITY * slope * DT;
+            self.tumble_rate *= 1.0 - TUMBLE_DAMPING * DT;
+        } else {
+            self.tumble_rate *= 1.0 - TUMBLE_AIR_DAMPING * DT;
+        }
+        self.tumble += self.tumble_rate * DT;
+        let after = Self::wrapped(self.tumble);
+        let quarter = std::f32::consts::FRAC_PI_2;
+        if !self.airborne && (before / quarter).floor() != (after / quarter).floor() {
+            let speed = self.tumble_rate.abs() * TUMBLE_HALF_WIDTH;
+            events.impact = events.impact.max(speed * TUMBLE_THUD);
+            self.tumble_rate *= TUMBLE_CONTACT;
+        }
+        if !self.airborne && after.abs() < TUMBLE_SETTLE && self.tumble_rate.abs() < TUMBLE_SETTLE {
+            self.tumble = 0.0;
+            self.tumble_rate = 0.0;
+        }
+        if self.overturned() && !self.airborne {
+            let drag = (-TUMBLE_FRICTION * DT).exp();
+            self.velocity = (self.velocity.0 * drag, self.velocity.1 * drag);
+            self.yaw_rate *= drag;
+            self.upturned = if self.tumble_rate.abs() < TUMBLE_REST {
+                self.upturned + DT
+            } else {
+                0.0
+            };
+        } else {
+            self.upturned = 0.0;
+        }
+    }
+
     pub fn rotation(&self) -> Mat3Fx12 {
         Mat3Fx12::rotation_y(angle(self.heading))
             * Mat3Fx12::rotation_x(angle(self.pitch))
-            * Mat3Fx12::rotation_z(angle(self.roll))
+            * Mat3Fx12::rotation_z(angle(self.roll + self.tumble))
     }
 
     pub fn origin(&self) -> Vec3i32 {
-        world_to_psx(self.x, self.y + RIDE_HEIGHT - self.suspension, self.z)
+        let base = world_to_psx(self.x, self.y + RIDE_HEIGHT - self.suspension, self.z);
+        if self.tumble == 0.0 {
+            return base;
+        }
+        let centre = world_to_psx(
+            self.x,
+            self.y - self.suspension + Self::tumble_lift(self.tumble),
+            self.z,
+        );
+        let offset = self
+            .rotation()
+            .apply(Vec3i32::new(0, -units(TUMBLE_CENTRE), 0));
+        Vec3i32::new(
+            centre.x - offset.x,
+            centre.y - offset.y,
+            centre.z - offset.z,
+        )
     }
 
     pub fn wheel_rotation(&self) -> Mat3Fx12 {
@@ -677,7 +820,14 @@ impl Car {
     }
 
     pub fn wheel_origin(&self) -> Vec3i32 {
-        world_to_psx(self.x, self.y, self.z)
+        if self.tumble == 0.0 {
+            return world_to_psx(self.x, self.y, self.z);
+        }
+        let origin = self.origin();
+        let drop = self
+            .rotation()
+            .apply(Vec3i32::new(0, units(RIDE_HEIGHT - self.suspension), 0));
+        Vec3i32::new(origin.x + drop.x, origin.y + drop.y, origin.z + drop.z)
     }
 }
 
@@ -820,6 +970,30 @@ const WHEEL_WELL: Rgb = [14, 14, 16];
 const LAMP_HOUSING: Rgb = [24, 24, 26];
 const SUMP_GUARD: Rgb = [150, 150, 156];
 const RIDE_HEIGHT: f32 = 0.08;
+const SOLID_CIRCLE_OFFSET: f32 = 1.1;
+const SOLID_CIRCLE_RADIUS: f32 = 0.85;
+const SOLID_BOUNCE: f32 = 0.2;
+const SOLID_SPIN: f32 = 0.25;
+const SOLID_TRIP: f32 = 0.15;
+const TUMBLE_HALF_WIDTH: f32 = 0.84;
+const TUMBLE_HALF_HEIGHT: f32 = 0.64;
+const TUMBLE_CENTRE: f32 = TUMBLE_HALF_HEIGHT - RIDE_HEIGHT;
+const TUMBLE_TIP: f32 = 0.9;
+const TUMBLE_FACE: f32 = 0.05;
+const TUMBLE_GRAVITY: f32 = 28.0;
+const TUMBLE_DAMPING: f32 = 1.5;
+const TUMBLE_CONTACT: f32 = 0.7;
+const TUMBLE_LANDING: f32 = 0.6;
+const TUMBLE_SETTLE: f32 = 0.03;
+const TUMBLE_FRICTION: f32 = 1.8;
+const TUMBLE_REST: f32 = 0.4;
+const TUMBLE_THUD: f32 = 1.5;
+const TRIP_GAIN: f32 = 0.6;
+const TRIP_BITE: (f32, f32, f32) = (0.15, 0.5, 1.0);
+const TRIP_SOFT: f32 = 0.6;
+const LAUNCH_ROLL: f32 = 0.35;
+const LAUNCH_MAX: f32 = 1.2;
+const TUMBLE_AIR_DAMPING: f32 = 0.4;
 const SPRING: f32 = 90.0;
 const DAMPING: f32 = 9.0;
 const FRONT: f32 = BODY_FRONT;
@@ -1597,8 +1771,10 @@ impl CarMesh {
         fog_tint: Rgb,
     ) {
         let placement = |wheel: bool| {
-            if wheel {
+            if wheel && car.tumble == 0.0 {
                 (car.wheel_rotation(), car.wheel_origin())
+            } else if wheel {
+                (car.rotation(), car.wheel_origin())
             } else {
                 (car.rotation(), car.origin())
             }
@@ -1749,7 +1925,11 @@ mod tests {
         let &(index, side) = ditched
             .iter()
             .find(|&&(index, side)| {
-                (index - 5..index + 5).all(|near| track.ditch(near, side) > 0.5)
+                (index - 5..index + 5).all(|near| {
+                    track.ditch(near, side) > 0.5
+                        && track.obstacle(near, side).is_none()
+                        && track.side_height(near, side * (track.shoulder(near) + 6.0)) < 1.5
+                })
             })
             .unwrap();
         let sample = track.sample(index);
@@ -1780,11 +1960,57 @@ mod tests {
     }
 
     #[test]
+    fn handbrake_holds_on_a_slope() {
+        let start = 10780;
+        let travel = |handbrake: bool| {
+            let mut track = Track::new(1);
+            track.ensure(start + 200);
+            let sample = track.sample(start);
+            let mut car = Car::new(&track);
+            car.x = sample.x;
+            car.z = sample.z;
+            car.reset_to_track(&track);
+            let origin = (car.x, car.z);
+            for _ in 0..240 {
+                car.update(
+                    Controls {
+                        throttle: 0.0,
+                        steer: 0.0,
+                        handbrake,
+                    },
+                    &mut track,
+                );
+            }
+            (car.x - origin.0).hypot(car.z - origin.1)
+        };
+        let (rolled, held) = (travel(false), travel(true));
+        assert!(rolled > 1.0, "slope too gentle to test: {rolled}");
+        assert!(held < 0.2, "rolled {held} m with the handbrake on");
+    }
+
+    #[test]
+    fn reset_settles_wheels_and_body_at_once() {
+        let track = Track::new(1);
+        let mut car = Car::new(&track);
+        car.slope_pitch = 0.4;
+        car.slope_roll = -0.6;
+        car.suspension = 0.1;
+        car.tumble = 2.0;
+        car.reset_to_track(&track);
+        assert_eq!(
+            (car.slope_pitch, car.slope_roll, car.suspension),
+            (0.0, 0.0, 0.0)
+        );
+        assert_eq!(car.wheel_rotation().0, car.rotation().0);
+    }
+
+    #[test]
     fn can_leave_the_road_and_keep_driving() {
         for seed in 0..6u64 {
             let mut track = Track::new(seed);
             let mut car = Car::new(&track);
             let mut furthest = 0.0f32;
+            let mut after_leaving = 0.0f32;
             for tick in 0..600 {
                 let steering = (210..270).contains(&tick);
                 let steer = if steering { -1.0 } else { 0.0 };
@@ -1799,12 +2025,15 @@ mod tests {
                 if let Some(road) = track.terrain(car.x, car.z).road {
                     furthest = furthest.max(road.distance);
                 }
+                if tick == 360 {
+                    after_leaving = car.speed();
+                }
             }
             assert!(
                 furthest > 8.0,
                 "seed {seed} only reached {furthest} m from the road"
             );
-            assert!(car.speed() > 8.0, "seed {seed} stuck at {}", car.speed());
+            assert!(after_leaving > 8.0, "seed {seed} stuck at {after_leaving}");
             car.reset_to_track(&track);
             let road = track.terrain(car.x, car.z).road.unwrap();
             assert!(road.distance < 0.5);
@@ -2072,6 +2301,9 @@ mod tests {
                 for speed in [10.0f32, 20.0, 30.0] {
                     let mut track = Track::new(3);
                     track.ensure(400);
+                    for sample in &mut track.samples[20..60] {
+                        sample.smooth = true;
+                    }
                     let mut car = Car::new(&track);
                     let start = track.sample(30);
                     let (x, z) = start.offset(lateral);

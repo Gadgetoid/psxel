@@ -130,7 +130,7 @@ impl Blends {
                     SIZE,
                     &indices,
                 );
-                write_faded(vram, image.texture.clut, &palette, &indices);
+                write_faded(vram, image.texture.clut, &palette);
             }
         }
     }
@@ -178,6 +178,43 @@ impl Blends {
             stage => Choice::Mix(self.slots[slot][stage - 1]),
         }
     }
+}
+
+pub fn bake_between(
+    sheet: &mut SpriteSheet,
+    vram: &mut Vram,
+    from: &[u8],
+    to: &[u8],
+    seed: u64,
+) -> Image {
+    let (from, to) = (decode(from), decode(to));
+    let image = sheet.reserve_faded(SIZE, SIZE, PALETTE * 2);
+    let palette: Vec<Rgb> = [&from, &to]
+        .iter()
+        .flat_map(|texture| {
+            (0..PALETTE).map(|index| texture.palette.get(index).copied().unwrap_or([0, 0, 0]))
+        })
+        .collect();
+    let indices: Vec<u8> = mask(seed)
+        .iter()
+        .enumerate()
+        .map(|(texel, &value)| {
+            if value < 0.5 {
+                to.indices[texel] + PALETTE as u8
+            } else {
+                from.indices[texel]
+            }
+        })
+        .collect();
+    vram.write_texture(
+        image.texture.page,
+        image.u as usize,
+        image.v as usize,
+        SIZE,
+        &indices,
+    );
+    write_faded(vram, image.texture.clut, &palette);
+    image
 }
 
 fn periodic_noise(seed: u64, cells: usize, x: usize, y: usize) -> f32 {

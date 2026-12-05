@@ -165,6 +165,7 @@ pub struct WaterPoint {
     pub rush: f32,
     pub still: bool,
     pub frozen: bool,
+    pub muddy: bool,
 }
 
 struct TracePoint {
@@ -226,11 +227,6 @@ pub(super) struct StreamHit {
 
 pub(super) struct LakeHit {
     pub(super) beyond: f32,
-}
-
-fn smooth(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
 }
 
 fn padded_bounds(points: &[StreamPoint]) -> (f32, f32, f32, f32) {
@@ -549,6 +545,20 @@ impl Track {
     }
 
     pub fn water_surface(&self, x: f32, z: f32, road: Option<RoadPoint>) -> Option<WaterPoint> {
+        let pool = road
+            .filter(|road| road.distance <= self.half_width(road.index))
+            .and_then(|road| self.mud_pool(road.index, road.t));
+        if let Some(level) = pool {
+            return Some(WaterPoint {
+                level,
+                along: z,
+                across: x,
+                rush: 0.0,
+                still: true,
+                frozen: false,
+                muddy: true,
+            });
+        }
         let corridor = road
             .is_some_and(|road| road.distance < self.shoulder(road.index) + CORRIDOR_MARGIN)
             && !self
@@ -572,6 +582,7 @@ impl Track {
                 rush: hit.point.rush,
                 still: false,
                 frozen: stream.frozen,
+                muddy: false,
             });
         }
         self.lakes
@@ -587,6 +598,7 @@ impl Track {
                 rush: 0.0,
                 still: true,
                 frozen: lake.frozen,
+                muddy: false,
             })
     }
 
@@ -762,6 +774,7 @@ impl Track {
                 road.index.abs_diff(index) > STREAM_OWN_ROAD
                     && road.distance < self.shoulder(road.index) + width + STREAM_KEEP
             }) || self.water_surface(x, z, None).is_some()
+                || self.near_piece(x, z, width + STREAM_LEVEE)
             {
                 return false;
             }
@@ -921,6 +934,7 @@ impl Track {
             height: rise.max(HUMP_RISE),
             width,
             flat: hit.point.width,
+            tail: 1.0,
         });
         for near in first..=index {
             self.samples[near].y = self.elevation(Self::distance(near));
@@ -1184,11 +1198,12 @@ impl Track {
             z += direction.cos() * STREAM_STEP;
             let terrain = self.terrain(x, z);
             if travelled > STREAM_RUN_OUT
-                && self
+                && (self
                     .fords
                     .iter()
                     .chain(&self.rivers)
                     .any(|other| other.hit(x, z, 0.0).is_some())
+                    || self.near_piece(x, z, STREAM_WIDTH.1 + STREAM_LEVEE))
             {
                 break;
             }

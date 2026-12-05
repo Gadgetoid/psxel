@@ -5,6 +5,7 @@ use psxel_vram::Vram;
 use crate::art::{tiled, Art, Ground, Road};
 use crate::biome::{lerp_rgb, scale_rgb, Horizon, Prop, Rgb, Weather, BIOMES};
 use crate::blend::{Choice, Kind};
+use crate::landscape::{FOREST_HAZE, GROUND_BIAS as LANDSCAPE_BIAS};
 use crate::render::{
     fog_amount, screen_quad, units, world_to_psx, Camera, Point, Renderer, Surface, OT_SIZE,
     PROJECTION_H, SCREEN_HEIGHT, SCREEN_WIDTH, UNITS_PER_METER,
@@ -12,11 +13,14 @@ use crate::render::{
 use crate::rng::{hash, hash_float, value_noise, Rng};
 use crate::signs::road_sign;
 use crate::sprites::band_image;
-use crate::structure::{along, Extruder, Face, Section};
+use crate::structure::{
+    along, lit as structure_lit, road_path, stack_rank, straight_path, Frame, Kit, Knot, Local,
+    Shape, Sweep, CLIFF_TEXELS, CLIFF_TILE,
+};
 use crate::textures::{fog_band, Atlas, Image};
 use crate::track::{
-    NoteKind, RoadPoint, Track, Tunnel, TunnelStyle, ARCH_CLEARANCE, ARCH_LEG, ARCH_RISE,
-    ROAD_HALF, SAMPLE, STRUCTURE_KERB, TUNNEL_HEIGHT, TUNNEL_ROOF_HALF,
+    NoteKind, Obstacle, Piece, PieceKind, RoadPoint, Track, TunnelStyle, ARCH_CLEARANCE, ARCH_LEG,
+    ARCH_RISE, ROAD_HALF, SAMPLE, STRUCTURE_KERB, TUNNEL_HEIGHT, TUNNEL_ROOF_HALF,
 };
 use crate::water::{Corner, Waters, WATER_LIFT};
 
@@ -29,9 +33,6 @@ const SIGN_TEXELS: f32 = 48.0;
 const SIGN_MOUNT: f32 = 1.5;
 const SIGN_POST: f32 = 0.16;
 const SIGN_SETBACK: f32 = 0.8;
-const ROOF_CLEARANCE: f32 = 0.3;
-const TREELINE_TEXELS: usize = 8;
-const TREELINE_REPEAT: usize = 8;
 const TREELINE_INSIDE: f32 = 5.0;
 const TRUNK_CHANCE: f32 = 0.18;
 const FRINGE_NEAR: f32 = 1.5;
@@ -45,11 +46,26 @@ const TRUNK_TEXELS: f32 = 6.0;
 const TREELINE_CROWNS: f32 = 0.5;
 const TREELINE_FRONT: f32 = 0.45;
 const TREELINE_CROWN_SINK: f32 = 0.15;
-const CANOPY_GAP: f32 = 0.35;
-const CANOPY_CLOSE: f32 = 0.55;
-const CANOPY_REACH: f32 = 5.5;
-const CANOPY_DROOP: f32 = 3.0;
-const SHAFT_CHANCE: f32 = 0.25;
+const CANOPY_CLOSE: f32 = 0.82;
+const CANOPY_MIN_HEIGHT: f32 = 12.0;
+const CANOPY_HEIGHT: f32 = 15.0;
+const CANOPY_SPRING: f32 = 5.0;
+const CANOPY_CROWN: f32 = 13.0;
+const CANOPY_TOP: f32 = 26.0;
+const CANOPY_STEPS: usize = 8;
+const CANOPY_FACE: f32 = 1.5;
+const CANOPY_FACE_TEXELS: f32 = 6.0;
+const CANOPY_FACE_SHADE: Rgb = [72, 80, 72];
+const CANOPY_LUMP: f32 = 9.0;
+const CANOPY_BIAS: i32 = -4;
+const CANOPY_TUCK: f32 = 9.0;
+const CANOPY_RUN: usize = 6;
+const CANOPY_TEXELS: f32 = 3.0;
+const CANOPY_SHADE: Rgb = [70, 80, 70];
+const SHAFT_CHANCE: f32 = 0.22;
+const SHAFT_PATCH: f32 = 11.0;
+const SHAFT_SPREAD: f32 = 8.0;
+const SHAFT_PATCH_EDGE: f32 = 0.6;
 const SHAFT_STRENGTH: f32 = 0.45;
 const SHAFT_COLOR: [f32; 3] = [255.0, 240.0, 190.0];
 const SHAFT_TOP_WIDTH: f32 = 0.8;
@@ -68,12 +84,10 @@ const GUST_STORM: f32 = 13.0;
 const GUST_WIND: (f32, f32) = (0.8, 0.6);
 const GUST_GROWTH: f32 = 1.4;
 const GUST_GLOW: f32 = 1.6;
-const CLIFF_TEXELS: f32 = 8.0;
-const CLIFF_TILE: f32 = 64.0;
 const BACKDROP_STORM_BANDS: f32 = 4.0;
 const RAIN_FALL: f32 = 9.0;
 const STORM_FALL: f32 = 7.0;
-const GROUND_BIAS: i32 = 160;
+const STRIP_BIAS: i32 = 160;
 const WATER_BIAS: i32 = -250;
 const BEAM_STRENGTH: f32 = 0.5;
 const SINGLE_TRACK_HALF: f32 = 3.7;
@@ -87,16 +101,39 @@ const PARAPET: f32 = 0.9;
 const FASCIA: f32 = 1.1;
 const PIER_SPACING: usize = 4;
 const PIER_HALF: f32 = 0.45;
-const CONCRETE: Rgb = [150, 146, 138];
+const PIER_SINK: f32 = 0.3;
+const PARAPET_THICKNESS: f32 = 0.3;
 const STONE_TEXELS: f32 = 24.0;
+const WALL_SINK: f32 = 0.3;
+const BARRIER_TOP: f32 = 0.85;
+const BARRIER_BOTTOM: f32 = 0.4;
+const BARRIER_TEXELS: f32 = 15.0;
+const BARRIER_POST: Rgb = [150, 150, 150];
 const PORTAL_TEXELS: f32 = 12.0;
 const PIER_TEXELS: f32 = 8.0;
 const PUDDLE_DRIFT: f32 = 2.0;
-const WATER_SHADE: f32 = 0.65;
+const PUDDLE_SHEEN: f32 = 1.4;
 const SOFT_SHADE: f32 = 0.25;
 const ARCH_SPRING: f32 = 3.2;
 const ARCH_CROWN: f32 = 6.2;
-const ARCH_SEGMENTS: usize = 6;
+const ARCH_SEGMENTS: usize = 8;
+const HEWN_SPRING: f32 = 2.2;
+const HEWN_CROWN: f32 = 6.0;
+const HEWN_JITTER: f32 = 0.7;
+const HEWN_LIP: f32 = 0.6;
+const HEWN_LIP_WIDTH: f32 = 1.4;
+const FACADE_WING: f32 = 5.0;
+const FACADE_DEPTH: f32 = 0.9;
+const CORNICE_OVERHANG: f32 = 0.35;
+const CORNICE_HEIGHT: f32 = 0.6;
+const LAMP_EVERY: usize = 3;
+const LAMP_DROP: f32 = 0.25;
+const LAMP_SIZE: (f32, f32, f32) = (0.35, 1.2, 0.18);
+const ROOF_THICKNESS: f32 = 1.0;
+const ROOF_LIFT: f32 = 0.05;
+const ROOF_SPREAD: f32 = 7.5;
+const ROOF_PORTAL: usize = 2;
+const ROOF_STEPS: usize = 4;
 const GALLERY_LIGHT: f32 = 2.2;
 const GALLERY_PARAPET: f32 = 1.0;
 const GALLERY_LINTEL: f32 = 1.1;
@@ -105,15 +142,54 @@ const GALLERY_EAVE: f32 = 0.6;
 const GALLERY_DEPTH: f32 = 1.4;
 const GALLERY_FOOTING: f32 = 2.0;
 const GALLERY_BACK: f32 = 1.5;
-const GALLERY_PORTAL: f32 = 1.2;
 const GALLERY_ROOF: f32 = 0.9;
 const GALLERY_EAVE_DEPTH: f32 = 0.5;
-const GALLERY_BAY: f32 = 4.0;
 const GALLERY_PILLAR_SPACING: f32 = 7.0;
-const GALLERY_PIER_PROUD: f32 = 0.4;
-const GALLERY_SPREAD: f32 = 4.0;
 const DAM_TEXELS: f32 = 8.0;
-const DAM_BANDS: usize = 3;
+const DAM_FOOT: f32 = 1.0;
+const PIECE_RANGE: f32 = 230.0;
+const PIECE_TEXELS: f32 = 12.0;
+const PIECE_BIAS: i32 = 0;
+const PIECE_LAYER: i32 = 16;
+const PIECE_CENTRE: f32 = 2.0;
+const PIECE_NEAREST: u16 = 192;
+const HOUSE_PROUD: f32 = 0.12;
+const HEDGE_TEXELS: f32 = 24.0;
+const HEDGE_LUMP: f32 = 0.9;
+const HOUSE_STOREY: f32 = 2.8;
+const HOUSE_FOOTING: f32 = 0.6;
+const HOUSE_PITCH: f32 = 0.7;
+const HOUSE_EAVE: f32 = 0.45;
+const HOUSE_SLAB: f32 = 0.2;
+const ALONG_SHADE: f32 = 3.0;
+const BACKDROP_DUSK: Rgb = [170, 112, 96];
+const CLOD_LIMIT: usize = 220;
+const CLOD_BURST: f32 = 24.0;
+const CLOD_GRAVITY: f32 = 9.8;
+const CLOD_SIZE: (f32, f32) = (0.1, 0.22);
+const SNOW_WEAR_RUN: f32 = 90.0;
+const SNOW_NARROW_WEAR: f32 = 0.45;
+const SPECTATOR_SCALE: (f32, f32) = (0.9, 1.05);
+const YARD_WALL_HEIGHT: f32 = 1.0;
+const YARD_WALL_SINK: f32 = 0.4;
+const YARD_WALL_THICKNESS: f32 = 0.45;
+const YARD_GATE: f32 = 0.9;
+const HOUSE_CHIMNEY: f32 = 0.35;
+const HOUSE_CHIMNEY_RISE: f32 = 0.6;
+const HOUSE_WINDOW_NIGHT: Rgb = [250, 200, 110];
+const TEMPLE_TIER: f32 = 2.6;
+const TEMPLE_TAPER: f32 = 0.6;
+const TEMPLE_SHRINE: f32 = 3.2;
+const TEMPLE_DOOR: Rgb = [20, 18, 15];
+const TEMPLE_STEPS: usize = 3;
+const TEMPLE_STAIR_FOOT: f32 = 1.5;
+const TEMPLE_STAIR_SHADE: f32 = 0.6;
+const HOODOO_DRUMS: usize = 4;
+const HOODOO_SIDES: usize = 7;
+const HOODOO_ROUGH: f32 = 0.3;
+const HOODOO_TAPER: f32 = 0.82;
+const DAM_CREST: f32 = 0.8;
+const DAM_BATTER: f32 = 0.12;
 const ARCH_STEPS: usize = 12;
 const ARCH_LEG_STEPS: usize = 3;
 const ARCH_SIDES: usize = 8;
@@ -124,7 +200,6 @@ const ARCH_SINK: f32 = 1.5;
 const ARCH_TEXELS: f32 = 6.0;
 const ARCH_VARIETY: f32 = 0.5;
 const ARCH_ROUGH: f32 = 0.16;
-const LAKE_DEEP: Rgb = [20, 50, 75];
 const RIPPLE_BASE: f32 = 0.3;
 const RIPPLE_STORM: f32 = 1.2;
 const RIPPLE_WRAP: f32 = 4096.0;
@@ -136,8 +211,6 @@ const HUMP_STEPS: usize = 4;
 const HUMP_TEXELS: f32 = 12.0;
 const HUMP_FOOTING: f32 = 0.5;
 const HUMP_WALL: f32 = 0.5;
-
-type AverageCache = Vec<((u8, u8, u8, u8), Rgb)>;
 
 struct Station {
     x: f32,
@@ -158,6 +231,7 @@ pub struct Particle {
 
 pub struct World {
     pub particles: Vec<Particle>,
+    clods: Vec<Particle>,
     gusts: Vec<Particle>,
     pub landscape: crate::landscape::Landscape,
     drops: Vec<[f32; 4]>,
@@ -176,6 +250,7 @@ pub struct Lighting {
     pub sky_top: Rgb,
     pub sky_horizon: Rgb,
     pub daylight: f32,
+    pub warmth: f32,
     pub headlight: Option<Headlight>,
 }
 
@@ -185,12 +260,17 @@ pub struct Headlight {
     pub z: f32,
     pub forward: (f32, f32),
     pub strength: f32,
+    pub rear: f32,
 }
 
 const BEAM_COLOR: [f32; 3] = [235.0, 220.0, 175.0];
 const BEAM_RANGE: f32 = 60.0;
+const REAR_COLOR: [f32; 3] = [130.0, 12.0, 8.0];
+const REAR_RANGE: f32 = 10.0;
+const REAR_WIDTH: f32 = 3.0;
+const REAR_OFFSET: f32 = 1.9;
 const REFLECT_RANGE: f32 = 160.0;
-const REFLECT_COLOR: Rgb = [210, 205, 180];
+pub const REFLECT_COLOR: Rgb = [210, 205, 180];
 
 impl Lighting {
     pub fn beam(&self, x: f32, z: f32) -> f32 {
@@ -227,11 +307,30 @@ impl Lighting {
     }
 
     pub fn lit_by_beam(&self, color: Rgb, x: f32, z: f32) -> Rgb {
-        let beam = self.beam(x, z);
-        if beam <= 0.0 {
+        let (beam, rear) = (self.beam(x, z), self.rear_glow(x, z));
+        if beam <= 0.0 && rear <= 0.0 {
             return color;
         }
-        [0, 1, 2].map(|c| (color[c] as f32 + BEAM_COLOR[c] * beam * BEAM_STRENGTH).min(255.0) as u8)
+        [0, 1, 2].map(|c| {
+            (color[c] as f32 + BEAM_COLOR[c] * beam * BEAM_STRENGTH + REAR_COLOR[c] * rear)
+                .min(255.0) as u8
+        })
+    }
+
+    fn rear_glow(&self, x: f32, z: f32) -> f32 {
+        let Some(light) = self.headlight else {
+            return 0.0;
+        };
+        let (dx, dz) = (x - light.x, z - light.z);
+        let behind = -(dx * light.forward.0 + dz * light.forward.1) - REAR_OFFSET;
+        if behind <= 0.0 || behind > REAR_RANGE {
+            return 0.0;
+        }
+        let lateral = (dx * light.forward.1 - dz * light.forward.0).abs();
+        let width = REAR_WIDTH + behind * 0.4;
+        let spread = (1.0 - (lateral / width).powi(2)).max(0.0);
+        let falloff = (1.0 - behind / REAR_RANGE).powi(2);
+        light.rear * spread * falloff * (behind / 0.8).min(1.0)
     }
 
     pub fn shade(&self) -> f32 {
@@ -244,6 +343,7 @@ impl World {
         let rng = Rng::new(seed ^ 0xf1a4e);
         Self {
             particles: Vec::new(),
+            clods: Vec::new(),
             gusts: Vec::new(),
             landscape: crate::landscape::Landscape::default(),
             drops: Vec::new(),
@@ -285,8 +385,42 @@ impl World {
         }
     }
 
+    pub fn spawn_clods(&mut self, position: [f32; 3], thrown: [f32; 3], color: Rgb, amount: f32) {
+        let count = amount.min(CLOD_BURST) as usize + usize::from(self.rng.chance(amount.fract()));
+        for _ in 0..count {
+            if self.clods.len() >= CLOD_LIMIT {
+                break;
+            }
+            let rise = thrown[1] * self.rng.range(0.6, 1.2);
+            let shade = self.rng.range(0.75, 1.1);
+            self.clods.push(Particle {
+                position: [
+                    position[0] + self.rng.range(-0.15, 0.15),
+                    position[1] + 0.1,
+                    position[2] + self.rng.range(-0.15, 0.15),
+                ],
+                velocity: [
+                    thrown[0] * self.rng.range(0.6, 1.1) + self.rng.range(-1.0, 1.0),
+                    rise,
+                    thrown[2] * self.rng.range(0.6, 1.1) + self.rng.range(-1.0, 1.0),
+                ],
+                life: 2.0 * rise / CLOD_GRAVITY,
+                size: self.rng.range(CLOD_SIZE.0, CLOD_SIZE.1),
+                color: scale_rgb(color, shade),
+            });
+        }
+    }
+
     pub fn update(&mut self, dt: f32) {
         self.time += dt;
+        for clod in &mut self.clods {
+            for axis in 0..3 {
+                clod.position[axis] += clod.velocity[axis] * dt;
+            }
+            clod.velocity[1] -= CLOD_GRAVITY * dt;
+            clod.life -= dt;
+        }
+        self.clods.retain(|clod| clod.life > 0.0);
         let breeze = RIPPLE_BASE + RIPPLE_STORM * self.storm;
         self.ripple.0 = (self.ripple.0 + GUST_WIND.0 * breeze * dt).rem_euclid(RIPPLE_WRAP);
         self.ripple.1 = (self.ripple.1 + GUST_WIND.1 * breeze * dt).rem_euclid(RIPPLE_WRAP);
@@ -330,29 +464,25 @@ impl World {
             renderer, vram, atlas, art, track, from_index, window, lighting, &waters,
         );
         let fog_tint = |image: &Image| fog_tint_from(atlas.average(vram, image), lighting.fog);
-        let averages: std::cell::RefCell<AverageCache> = Default::default();
+        let material = |image: &Image| Surface::textured(image.texture).tinted(lighting.fog);
         let faded = |image: &Image, x: f32, z: f32| {
-            let key = (image.texture.page.x, image.texture.page.y, image.u, image.v);
-            let cached = averages
-                .borrow()
-                .iter()
-                .find(|(entry, _)| *entry == key)
-                .map(|e| e.1);
-            let average = cached.unwrap_or_else(|| {
-                let average = atlas.average(vram, image);
-                averages.borrow_mut().push((key, average));
-                average
-            });
             let band = fog_band(fog_amount((x - camera.x).hypot(z - camera.z)));
-            Surface::textured(band_image(image, band).texture)
-                .tinted(fog_tint_from(average, lighting.fog))
+            Surface::textured(band_image(image, band).texture).tinted(lighting.fog)
         };
-        self.draw_bridges(renderer, art, track, window, lighting, &faded);
+        let ground = |x: f32, z: f32| self.landscape.height_at(track, x, z);
+        let kit = Kit {
+            track,
+            lighting,
+            eye: [camera.x, camera.y, camera.z],
+            ground: &ground,
+        };
+        self.draw_bridges(renderer, art, &kit, window, &material);
         self.draw_humpbacks(renderer, art, track, window, lighting, &faded);
-        self.draw_walls(renderer, art, track, camera, window, lighting, &faded);
-        self.draw_treeline(renderer, vram, atlas, art, track, camera, window, lighting);
-        self.draw_tunnels(renderer, art, track, window, lighting, &faded);
-        self.draw_dams(renderer, art, track, window, lighting, &faded);
+        self.draw_walls(renderer, art, &kit, window, &material);
+        self.draw_treeline(renderer, atlas, art, track, camera, window, lighting);
+        self.draw_tunnels(renderer, art, &kit, window, &material);
+        self.draw_dams(renderer, art, &kit, window, &material);
+        self.draw_pieces(renderer, art, &kit, camera, &material);
         self.draw_arches(renderer, art, track, window, lighting, &faded);
         self.draw_puddles(renderer, art, camera, track, window, lighting, &fog_tint);
         for stream in track.fords.iter().chain(&track.rivers) {
@@ -370,208 +500,162 @@ impl World {
         self.draw_particles(renderer, atlas, camera, lighting);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn draw_walls(
         &self,
         renderer: &mut Renderer,
         art: &Art,
-        track: &Track,
-        camera: &Camera,
+        kit: &Kit,
         window: (usize, usize),
-        lighting: Lighting,
-        faded: &dyn Fn(&Image, f32, f32) -> Surface,
+        material: &dyn Fn(&Image) -> Surface,
     ) {
+        let track = kit.track;
         let (start, end) = window;
-        let sun = lighting.sun_direction;
-        for index in start..end {
-            for side in [-1.0f32, 1.0] {
-                let (Some(first), Some(second)) =
-                    (track.obstacle(index, side), track.obstacle(index + 1, side))
-                else {
+        let kind = |index: usize, side: f32| {
+            track
+                .obstacle(index, side)
+                .filter(|obstacle| !obstacle.trees && !obstacle.rock)
+                .map(|obstacle| {
+                    (
+                        obstacle.barrier,
+                        track.dam_at(index).is_some(),
+                        obstacle.hedge,
+                    )
+                })
+        };
+        for side in [-1.0f32, 1.0] {
+            let mut index = start;
+            while index < end {
+                let Some(first) = kind(index, side) else {
+                    index += 1;
                     continue;
                 };
-                if first.barrier != second.barrier
-                    || first.trees
-                    || second.trees
-                    || first.rock
-                    || second.rock
-                {
+                let mut last = index;
+                while last + 1 < end && kind(last + 1, side) == Some(first) {
+                    last += 1;
+                }
+                let run = (index, last + 1);
+                index = last + 1;
+                let Some(obstacle) = track.obstacle(run.0, side) else {
+                    continue;
+                };
+                let caps = (
+                    run.0 == start || kind(run.0 - 1, side) != Some(first),
+                    run.1 >= end || kind(run.1, side) != Some(first),
+                );
+                let path = road_path(track, (run.0, 0.0), (run.1, 0.0));
+                let set_back = obstacle.lateral.abs() - track.half_width(run.0);
+                let (barrier, on_dam, hedge) = first;
+                if barrier {
+                    self.draw_barrier(renderer, art, kit, &path, side, set_back, material);
                     continue;
                 }
-                let (lateral_a, lateral_b) = (first.lateral, second.lateral);
-                let (wall_height, wall_thickness) = (first.height, first.thickness);
-                let material = if first.barrier {
-                    art.barrier
-                } else {
-                    tiled(&if track.ground_at(index) == Ground::Earth {
-                        art.desert_wall
-                    } else {
-                        art.stone_wall
-                    })
-                };
-                let (a, b) = (track.sample(index), track.sample(index + 1));
-                let wall_surface = faded(&material, a.x, a.z);
-                let origin = world_to_psx(a.x, a.y, a.z);
-                renderer.set_object(origin, Mat3Fx12::IDENTITY);
-                let on_dam = track.dam_at(index).is_some();
-                let corner = |sample: &crate::track::Sample, lateral: f32, offset: f32, up: f32| {
-                    let (rx, rz) = sample.right();
-                    let reach = lateral + side * offset;
-                    let (x, z) = (sample.x + rx * reach, sample.z + rz * reach);
-                    let base = if on_dam {
-                        track.terrain(x, z).road.map_or(sample.y, |road| {
-                            track.ground(road.index, road.t, road.lateral)
-                        }) - 0.2
-                    } else {
-                        self.landscape.height_at(track, x, z) - 0.2
-                    };
-                    let position = world_to_psx(x, base + up, z);
-                    (
-                        Vec3i16::new(
-                            (position.x - origin.x) as i16,
-                            (position.y - origin.y) as i16,
-                            (position.z - origin.z) as i16,
-                        ),
-                        x,
-                        base + up,
-                        z,
-                    )
-                };
-                let lit = |facing: f32, x: f32, z: f32| {
-                    let shade = (0.55 + facing * 0.45).clamp(0.3, 1.1);
-                    let base = [0, 1, 2].map(|c| {
-                        let light =
-                            (lighting.ambient[c] as f32 + lighting.sun[c] as f32 * shade) / 255.0;
-                        (128.0 * light).clamp(0.0, 255.0) as u8
-                    });
-                    lighting.lit_by_beam(base, x, z)
-                };
-                let (rx, rz) = a.right();
-                let facing = (rx * sun[0] + rz * sun[2]) * side;
-                let (u0, length, v0, height, top) = if first.barrier {
-                    (
-                        material.u,
-                        material.width - 1,
-                        material.v,
-                        material.height - 1,
-                        (1, 2),
-                    )
-                } else {
-                    (
-                        0,
-                        ((SAMPLE * STONE_TEXELS) as u8).max(1),
-                        0,
-                        (wall_height * STONE_TEXELS) as u8,
-                        (0, (wall_thickness * STONE_TEXELS) as u8),
-                    )
-                };
-                let faces = [
-                    (0.0, 0.0, wall_height, 0.0, -facing, (0, height), -1.0),
-                    (
-                        wall_thickness,
-                        wall_thickness,
-                        wall_height,
-                        0.0,
-                        facing,
-                        (0, height),
-                        1.0,
-                    ),
-                    (0.0, wall_thickness, wall_height, wall_height, 0.9, top, 0.0),
-                ];
-                for (
-                    offset_top,
-                    offset_bottom,
-                    top,
-                    bottom,
-                    face_light,
-                    (v_start, v_span),
-                    outward,
-                ) in faces
-                {
-                    let points = [
-                        corner(&a, lateral_a, offset_top, top),
-                        corner(&b, lateral_b, offset_top, top),
-                        corner(&a, lateral_a, offset_bottom, bottom),
-                        corner(&b, lateral_b, offset_bottom, bottom),
-                    ];
-                    let (_, x, y, z) = points[0];
-                    let visible = if outward == 0.0 {
-                        let along = [points[1].1 - x, points[1].2 - y, points[1].3 - z];
-                        let across = [points[2].1 - x, points[2].2 - y, points[2].3 - z];
-                        let normal = [
-                            along[1] * across[2] - along[2] * across[1],
-                            along[2] * across[0] - along[0] * across[2],
-                            along[0] * across[1] - along[1] * across[0],
-                        ];
-                        let facing = (camera.x - x) * normal[0]
-                            + (camera.y - y) * normal[1]
-                            + (camera.z - z) * normal[2];
-                        facing * normal[1] > 0.0
-                    } else {
-                        ((camera.x - x) * rx + (camera.z - z) * rz) * side * outward > 0.0
-                    };
-                    if !visible {
-                        continue;
-                    }
-                    let v_top = v0.wrapping_add(v_start);
-                    let uvs = [
-                        (u0, v_top),
-                        (u0.wrapping_add(length), v_top),
-                        (u0, v_top.wrapping_add(v_span)),
-                        (u0.wrapping_add(length), v_top.wrapping_add(v_span)),
-                    ];
-                    let points = points
-                        .iter()
-                        .zip(uvs)
-                        .map(|(&(position, x, _, z), uv)| {
-                            Point::new(position, lit(face_light, x, z), uv)
-                        })
-                        .collect::<Vec<_>>();
-                    renderer.polygon(&points, wall_surface, ROAD_BIAS + 10, 1);
+                if hedge {
+                    self.draw_hedge(
+                        renderer, art, kit, &path, side, set_back, &obstacle, material,
+                    );
+                    continue;
                 }
-                let continues = |other: Option<usize>| {
-                    other
-                        .and_then(|other| track.obstacle(other, side))
-                        .is_some_and(|obstacle| {
-                            !obstacle.trees && !obstacle.rock && obstacle.barrier == first.barrier
-                        })
+                let stone = tiled(&if track.ground_at(run.0) == Ground::Earth {
+                    art.desert_wall
+                } else {
+                    art.stone_wall
+                });
+                let knot = |offset: f32, up: f32| {
+                    let offset = side * (set_back + offset);
+                    if on_dam {
+                        Knot::road(side, offset, up)
+                    } else {
+                        Knot::ground(side, offset, up)
+                    }
                 };
-                let caps = [
-                    (&a, lateral_a, -1.0, continues(index.checked_sub(1))),
-                    (&b, lateral_b, 1.0, continues(Some(index + 2))),
-                ];
-                for (sample, lateral, outward, joined) in caps {
-                    if joined {
-                        continue;
-                    }
-                    let points = [
-                        corner(sample, lateral, 0.0, wall_height),
-                        corner(sample, lateral, wall_thickness, wall_height),
-                        corner(sample, lateral, 0.0, 0.0),
-                        corner(sample, lateral, wall_thickness, 0.0),
-                    ];
-                    let (_, x, _, z) = points[0];
-                    let (fx, fz) = sample.forward();
-                    if ((camera.x - x) * fx + (camera.z - z) * fz) * outward <= 0.0 {
-                        continue;
-                    }
-                    let end_facing = (fx * sun[0] + fz * sun[2]) * outward;
-                    let uvs = [
-                        (u0, v0),
-                        (u0.wrapping_add(top.1), v0),
-                        (u0, v0.wrapping_add(height)),
-                        (u0.wrapping_add(top.1), v0.wrapping_add(height)),
-                    ];
-                    let points = points
-                        .iter()
-                        .zip(uvs)
-                        .map(|(&(position, x, _, z), uv)| {
-                            Point::new(position, lit(end_facing, x, z), uv)
-                        })
-                        .collect::<Vec<_>>();
-                    renderer.polygon(&points, wall_surface, ROAD_BIAS + 10, 1);
-                }
+                let height = obstacle.height;
+                let shape = Shape::Loop(vec![
+                    knot(0.0, -WALL_SINK),
+                    knot(0.0, height),
+                    knot(obstacle.thickness, height),
+                    knot(obstacle.thickness, -WALL_SINK),
+                ]);
+                kit.sweep(
+                    renderer,
+                    &path,
+                    &Sweep::new(shape, material(&stone), STONE_TEXELS)
+                        .bias(ROAD_BIAS + 10)
+                        .caps(caps.0, caps.1),
+                );
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_hedge(
+        &self,
+        renderer: &mut Renderer,
+        art: &Art,
+        kit: &Kit,
+        path: &[Frame],
+        side: f32,
+        set_back: f32,
+        obstacle: &Obstacle,
+        material: &dyn Fn(&Image) -> Surface,
+    ) {
+        let (height, thickness) = (obstacle.height, obstacle.thickness);
+        let knot = |offset: f32, up: f32| Knot::ground(side, side * (set_back + offset), up);
+        let shape = Shape::Loop(vec![
+            knot(0.2, -WALL_SINK),
+            knot(0.0, height * 0.55),
+            knot(thickness * 0.25, height),
+            knot(thickness * 0.75, height * 0.97),
+            knot(thickness, height * 0.55),
+            knot(thickness - 0.2, -WALL_SINK),
+        ]);
+        let seed = kit.track.seed ^ if side < 0.0 { 0x4ed6 } else { 0x4ed7 };
+        kit.sweep(
+            renderer,
+            path,
+            &Sweep::new(shape, material(&tiled(&art.hedge)), HEDGE_TEXELS)
+                .bias(ROAD_BIAS + 10)
+                .lumpy(seed, HEDGE_LUMP),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_barrier(
+        &self,
+        renderer: &mut Renderer,
+        art: &Art,
+        kit: &Kit,
+        path: &[Frame],
+        side: f32,
+        set_back: f32,
+        material: &dyn Fn(&Image) -> Surface,
+    ) {
+        let board = material(&tiled(&art.barrier));
+        let knot = |up: f32| Knot::road(side, side * set_back, up);
+        kit.sweep(
+            renderer,
+            path,
+            &Sweep::new(
+                Shape::Strip(vec![knot(BARRIER_TOP), knot(BARRIER_BOTTOM)]),
+                board,
+                BARRIER_TEXELS / (BARRIER_TOP - BARRIER_BOTTOM),
+            )
+            .bias(ROAD_BIAS + 10)
+            .both_sides()
+            .reflective(),
+        );
+        let post = Sweep::new(Shape::Strip(Vec::new()), Surface::gouraud(), 1.0)
+            .tint(BARRIER_POST)
+            .bias(ROAD_BIAS + 12);
+        for frame in path {
+            let base = kit.place(frame, &Knot::ground(side, side * (set_back + 0.15), -0.2));
+            let heading = (-frame.right.1).atan2(frame.right.0);
+            kit.block(
+                renderer,
+                base,
+                heading,
+                (0.08, 0.08, BARRIER_TOP + 0.2),
+                &post,
+            );
         }
     }
 
@@ -579,7 +663,6 @@ impl World {
     fn draw_treeline(
         &self,
         renderer: &mut Renderer,
-        vram: &Vram,
         atlas: &Atlas,
         art: &Art,
         track: &Track,
@@ -588,7 +671,8 @@ impl World {
         lighting: Lighting,
     ) {
         let (start, end) = window;
-        let canopy_tint = fog_tint_from(atlas.average(vram, &art.canopy), lighting.fog);
+        let forest_fog = scale_rgb(lighting.fog, FOREST_HAZE);
+        let canopy_tint = forest_fog;
         let right = (camera.yaw.cos(), -camera.yaw.sin());
         let lit = |shade: f32, x: f32, z: f32| {
             let base = [0, 1, 2].map(|c| {
@@ -597,19 +681,97 @@ impl World {
             });
             lighting.lit_by_beam(base, x, z)
         };
+        let ground = |x: f32, z: f32| self.landscape.height_at(track, x, z);
+        let kit = Kit {
+            track,
+            lighting,
+            eye: [camera.x, camera.y, camera.z],
+            ground: &ground,
+        };
+        let cover = |index: usize| {
+            let sides = [-1.0f32, 1.0].map(|side| track.treeline(index, side).is_some());
+            let open = value_noise(track.seed ^ 0xca71, index as f32 / 5.0) >= CANOPY_CLOSE;
+            u8::from(!open && sides == [true, true])
+        };
+        let roofed = |index: usize| cover(index) != 0;
+        let mut index = start;
+        while index < end {
+            if !roofed(index) {
+                index += 1;
+                continue;
+            }
+            let kind = cover(index);
+            let mut last = index;
+            while last + 1 < end && cover(last + 1) == kind {
+                last += 1;
+            }
+            let run = (index, last + 1);
+            index = last + 1;
+            if run.1 - run.0 < CANOPY_RUN {
+                continue;
+            }
+            let path = road_path(track, (run.0, 0.0), (run.1, 0.0));
+            let foliage = Surface::textured(tiled(&art.foliage).texture).tinted(canopy_tint);
+            let (from, to) = (-1.0f32, 1.0f32);
+            let reach = track.shoulder(run.0) - track.half_width(run.0) + CANOPY_TUCK;
+            let lumps = hash(track.seed ^ 0xca72, run.0 as u64, 0);
+            let arch = |lump: f32, crown: f32, spring: f32| -> Vec<Knot> {
+                (0..=CANOPY_STEPS)
+                    .map(|step| {
+                        let t = step as f32 / CANOPY_STEPS as f32;
+                        let edge = from + (to - from) * t;
+                        let rise = (std::f32::consts::PI * t).sin();
+                        let bump = (hash_float(lumps, step as u64, 0) - 0.5) * lump;
+                        Knot::road(edge, edge * reach, spring + (crown - spring) * rise + bump)
+                    })
+                    .collect()
+            };
+            let inner = arch(0.0, CANOPY_CROWN, CANOPY_SPRING);
+            let outer = arch(CANOPY_LUMP, CANOPY_TOP, CANOPY_TOP);
+            let ring = || Shape::Ring {
+                inner: inner.clone(),
+                outer: outer.clone(),
+            };
+            let mut shell = Sweep::new(ring(), foliage, CANOPY_TEXELS)
+                .tint(CANOPY_SHADE)
+                .bias(CANOPY_BIAS)
+                .caps(false, false);
+            shell.outer_faces = true;
+            kit.sweep(renderer, &path, &shell);
+            let trees = tiled(&art.treeline[run.0 % art.treeline.len()]);
+            let face = Surface::textured(trees.texture).tinted(forest_fog);
+            let ends = [
+                (
+                    run.0 == start || cover(run.0 - 1) == 0,
+                    (run.0, 0.0),
+                    along(track, run.0, CANOPY_FACE),
+                    true,
+                ),
+                (
+                    run.1 >= end || cover(run.1) == 0,
+                    along(track, run.1, -CANOPY_FACE),
+                    (run.1, 0.0),
+                    false,
+                ),
+            ];
+            for (open, a, b, front) in ends {
+                if !open {
+                    continue;
+                }
+                let mut slab = Sweep::new(ring(), face, CANOPY_FACE_TEXELS)
+                    .tint(CANOPY_FACE_SHADE)
+                    .bias(CANOPY_BIAS - 8)
+                    .caps(front, !front);
+                slab.outer_faces = true;
+                kit.sweep(renderer, &road_path(track, a, b), &slab);
+            }
+        }
         for index in start..end {
             let walled = [-1.0f32, 1.0].map(|side| {
                 track
                     .treeline(index, side)
                     .zip(track.treeline(index + 1, side))
             });
-            let canopy = |side: f32| {
-                value_noise(track.seed ^ 0xca70 ^ side as i64 as u64, index as f32 / 7.0)
-            };
-            let closed = walled.iter().all(|walled| walled.is_some())
-                && [-1.0f32, 1.0]
-                    .iter()
-                    .all(|&side| canopy(side) > CANOPY_CLOSE);
             let mut tops: Vec<(f32, f32, f32)> = Vec::new();
             for (side, walled) in [-1.0f32, 1.0].into_iter().zip(walled) {
                 let Some((lateral_a, lateral_b)) = walled else {
@@ -625,63 +787,12 @@ impl World {
                     (x, ground, z, height)
                 };
                 let (a, b) = (edge(index, lateral_a), edge(index + 1, lateral_b));
-                let origin = world_to_psx(a.0, a.1, a.2);
-                renderer.set_object(origin, Mat3Fx12::IDENTITY);
-                let local = |x: f32, y: f32, z: f32| {
-                    let position = world_to_psx(x, y, z);
-                    Vec3i16::new(
-                        (position.x - origin.x) as i16,
-                        (position.y - origin.y) as i16,
-                        (position.z - origin.z) as i16,
-                    )
-                };
-                let near = track.sample(index);
-                let band = fog_band(fog_amount((near.x - camera.x).hypot(near.z - camera.z)));
-                let u0 = ((index % TREELINE_REPEAT) * TREELINE_TEXELS) as u8;
-                let u1 = u0 + TREELINE_TEXELS as u8 - 1;
-                if closed || canopy(side) > CANOPY_GAP {
-                    let reach = |lateral: f32| {
-                        if closed {
-                            lateral.abs()
-                        } else {
-                            CANOPY_REACH
-                        }
-                    };
-                    let (rx, rz) = track.sample(index).right();
-                    let (nx, nz) = track.sample(index + 1).right();
-                    let inward = |x: f32, y: f32, z: f32, rx: f32, rz: f32, reach: f32| {
-                        (
-                            x - rx * side * reach,
-                            y - CANOPY_DROOP,
-                            z - rz * side * reach,
-                        )
-                    };
-                    let (ta, tb) = ((a.0, a.1 + a.3, a.2), (b.0, b.1 + b.3, b.2));
-                    let (ia, ib) = (
-                        inward(ta.0, ta.1, ta.2, rx, rz, reach(lateral_a)),
-                        inward(tb.0, tb.1, tb.2, nx, nz, reach(lateral_b)),
-                    );
-                    tops.push((
-                        (ia.0 + ib.0) * 0.5,
-                        (ia.1 + ib.1) * 0.5,
-                        (ia.2 + ib.2) * 0.5,
-                    ));
-                    let leaves = band_image(&tiled(&art.canopy), band);
-                    let span =
-                        (reach(lateral_a) * TREELINE_TEXELS as f32 / SAMPLE).min(255.0) as u8;
-                    let points = [
-                        Point::new(local(ta.0, ta.1, ta.2), lit(0.7, ta.0, ta.2), (u0, 0)),
-                        Point::new(local(tb.0, tb.1, tb.2), lit(0.7, tb.0, tb.2), (u1, 0)),
-                        Point::new(local(ia.0, ia.1, ia.2), lit(0.9, ia.0, ia.2), (u0, span)),
-                        Point::new(local(ib.0, ib.1, ib.2), lit(0.9, ib.0, ib.2), (u1, span)),
-                    ];
-                    renderer.polygon(
-                        &points,
-                        Surface::textured(leaves.texture).tinted(canopy_tint),
-                        -4,
-                        1,
-                    );
-                }
+                let tall = a.3.min(b.3) > CANOPY_MIN_HEIGHT;
+                tops.push((
+                    (a.0 + b.0) * 0.5,
+                    (a.1 + b.1) * 0.5 + CANOPY_HEIGHT,
+                    (a.2 + b.2) * 0.5,
+                ));
                 for (salt, crown) in [
                     (6u64, true),
                     (7, true),
@@ -689,6 +800,9 @@ impl World {
                     (15, false),
                     (16, false),
                 ] {
+                    if crown && !tall {
+                        continue;
+                    }
                     let chance = if crown {
                         TREELINE_CROWNS
                     } else {
@@ -742,7 +856,7 @@ impl World {
                         color,
                     );
                 }
-                if hash_float(key, 10, 0) < TRUNK_CHANCE {
+                if tall && hash_float(key, 10, 0) < TRUNK_CHANCE {
                     let t = hash_float(key, 11, 0);
                     let (x, z) = (a.0 + (b.0 - a.0) * t, a.2 + (b.2 - a.2) * t);
                     let (rx, rz) = track.sample(index).right();
@@ -754,9 +868,16 @@ impl World {
                     let bark = art.bark[(hash(key, 14, 0) % art.bark.len() as u64) as usize];
                     let distance = (x - camera.x).hypot(z - camera.z);
                     let bark = band_image(&tiled(&bark), fog_band(fog_amount(distance)));
-                    self.trunk(renderer, &bark, [x, ground, z], top - ground, radius, &lit);
+                    self.trunk(
+                        renderer,
+                        &bark,
+                        [x, ground, z],
+                        (top - ground, radius),
+                        forest_fog,
+                        &lit,
+                    );
                 }
-                if hash_float(key, 2, 0) < TREELINE_VINES {
+                if tall && hash_float(key, 2, 0) < TREELINE_VINES {
                     let vine = art.vines[(hash(key, 3, 0) % art.vines.len() as u64) as usize];
                     let t = hash_float(key, 4, 0);
                     let (x, z) = (a.0 + (b.0 - a.0) * t, a.2 + (b.2 - a.2) * t);
@@ -780,7 +901,7 @@ impl World {
             }
             let shaft_key = hash(track.seed ^ 0x5aff, index as u64, 0);
             if !tops.is_empty()
-                && hash_float(shaft_key, 1, 0) < SHAFT_CHANCE
+                && hash_float(shaft_key, 1, 0) < SHAFT_CHANCE * shaft_cluster(track.seed, index)
                 && lighting.daylight > 0.3
             {
                 let count = tops.len() as f32;
@@ -799,8 +920,8 @@ impl World {
         renderer: &mut Renderer,
         bark: &Image,
         base: [f32; 3],
-        height: f32,
-        radius: f32,
+        (height, radius): (f32, f32),
+        fog: Rgb,
         lit: &dyn Fn(f32, f32, f32) -> Rgb,
     ) {
         renderer.set_object(world_to_psx(base[0], base[1], base[2]), Mat3Fx12::IDENTITY);
@@ -828,7 +949,7 @@ impl World {
                 point(ax, 0.0, az, (0, tall)),
                 point(bx, 0.0, bz, (across, tall)),
             ];
-            renderer.polygon(&points, Surface::textured(bark.texture).tinted(color), 0, 1);
+            renderer.polygon(&points, Surface::textured(bark.texture).tinted(fog), 0, 1);
         }
     }
 
@@ -846,7 +967,14 @@ impl World {
         let sample = track.sample(index);
         let along = (hash_float(key, 2, 0) - 0.5) * SAMPLE;
         let (fx, fz) = sample.forward();
-        let top = (top.0 + fx * along, top.1, top.2 + fz * along);
+        let (rx, rz) = sample.right();
+        let across = (hash_float(key, 3, 0) - 0.5) * SHAFT_SPREAD;
+        let girth = 0.6 + hash_float(key, 4, 0) * 0.9;
+        let top = (
+            top.0 + fx * along + rx * across,
+            top.1,
+            top.2 + fz * along + rz * across,
+        );
         let sun = lighting.sun_direction;
         let drop = top.1 - sample.y;
         let lean = drop / sun[1].abs().max(0.4);
@@ -878,10 +1006,22 @@ impl World {
             )
         };
         let points = [
-            Point::new(local(top, SHAFT_TOP_WIDTH, -1.0), color(1.0), (0, 0)),
-            Point::new(local(top, SHAFT_TOP_WIDTH, 1.0), color(1.0), (0, 0)),
-            Point::new(local(bottom, SHAFT_BOTTOM_WIDTH, -1.0), color(0.35), (0, 0)),
-            Point::new(local(bottom, SHAFT_BOTTOM_WIDTH, 1.0), color(0.35), (0, 0)),
+            Point::new(
+                local(top, SHAFT_TOP_WIDTH * girth, -1.0),
+                color(1.0),
+                (0, 0),
+            ),
+            Point::new(local(top, SHAFT_TOP_WIDTH * girth, 1.0), color(1.0), (0, 0)),
+            Point::new(
+                local(bottom, SHAFT_BOTTOM_WIDTH * girth, -1.0),
+                color(0.35),
+                (0, 0),
+            ),
+            Point::new(
+                local(bottom, SHAFT_BOTTOM_WIDTH * girth, 1.0),
+                color(0.35),
+                (0, 0),
+            ),
         ];
         let fog_enabled = renderer.fog_enabled;
         renderer.fog_enabled = false;
@@ -889,235 +1029,202 @@ impl World {
         renderer.fog_enabled = fog_enabled;
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn draw_tunnels(
         &self,
         renderer: &mut Renderer,
         art: &Art,
-        track: &Track,
+        kit: &Kit,
         window: (usize, usize),
-        lighting: Lighting,
-        faded: &dyn Fn(&Image, f32, f32) -> Surface,
+        material: &dyn Fn(&Image) -> Surface,
     ) {
+        let track = kit.track;
         let (start, end) = window;
-
-        let wall_color = |x: f32, z: f32, shade: f32| {
-            let base = [0, 1, 2].map(|c| {
-                let light = (lighting.ambient[c] as f32 + lighting.sun[c] as f32 * 0.4) / 255.0;
-                (128.0 * light * shade * TUNNEL_DARK * 2.0).clamp(0.0, 255.0) as u8
-            });
-            lighting.lit_by_beam(base, x, z)
-        };
-        let edge = |index: usize, side: f32, up: f32| {
-            let sample = track.sample(index);
-            let half = track.half_width(index);
-            let (rx, rz) = sample.right();
-            let lateral = (half + STRUCTURE_KERB) * side;
-            let y = sample.y + track.side_height(index, half * side) + up;
-            (sample.x + rx * lateral, y, sample.z + rz * lateral)
-        };
-        for index in start..end {
-            if !track.is_tunnel(index) {
-                continue;
-            }
-            let rock = tiled(&art.tunnel_lining(track.ground_at(index)));
-            let anchor = track.sample(index);
-            let origin = world_to_psx(anchor.x, anchor.y, anchor.z);
-            renderer.set_object(origin, Mat3Fx12::IDENTITY);
-            let local = |(x, y, z): (f32, f32, f32)| {
-                let position = world_to_psx(x, y, z);
-                Vec3i16::new(
-                    (position.x - origin.x) as i16,
-                    (position.y - origin.y) as i16,
-                    (position.z - origin.z) as i16,
-                )
-            };
-            let point = |position: (f32, f32, f32), shade: f32, uv: (u8, u8)| {
-                Point::new(
-                    local(position),
-                    wall_color(position.0, position.2, shade),
-                    uv,
-                )
-            };
-            let style = track
-                .tunnel_at(index)
-                .map_or(TunnelStyle::Square, |tunnel| tunnel.style);
-            let profile = tunnel_profile(style);
-            let lining = faded(&rock, anchor.x, anchor.z);
-            let brighten = if matches!(style, TunnelStyle::Gallery(_)) {
-                GALLERY_LIGHT
-            } else {
-                1.0
-            };
-            let mut travelled = 0.0;
-            for pair in profile.windows(2) {
-                let ((from_side, from_up), (to_side, to_up)) = (pair[0], pair[1]);
-                let half = track.half_width(index) + STRUCTURE_KERB;
-                let span = ((to_side - from_side) * half).hypot(to_up - from_up);
-                let shade = if (to_up - from_up).abs() > span * 0.7 {
-                    0.8
-                } else {
-                    0.5
-                } * brighten;
-                let (u0, u1) = (
-                    (travelled * PORTAL_TEXELS).clamp(0.0, 255.0) as u8,
-                    ((travelled + span) * PORTAL_TEXELS).clamp(0.0, 255.0) as u8,
-                );
-                travelled += span;
-                let along = (SAMPLE * PORTAL_TEXELS) as u8;
-                let points = [
-                    point(edge(index, from_side, from_up), shade, (u0, 0)),
-                    point(edge(index, to_side, to_up), shade, (u1, 0)),
-                    point(edge(index + 1, from_side, from_up), shade, (u0, along)),
-                    point(edge(index + 1, to_side, to_up), shade, (u1, along)),
-                ];
-                renderer.polygon(&points, lining, ROAD_BIAS + 40, 1);
-            }
-            let first_visible = index == start || !track.is_tunnel(index.saturating_sub(1));
-            if let (TunnelStyle::Gallery(open), true) = (style, first_visible) {
-                if let Some(tunnel) = track.tunnel_at(index) {
-                    self.draw_gallery(renderer, track, tunnel, open, lining, lighting, window);
-                }
-            }
-        }
         for tunnel in &track.tunnels {
-            if tunnel.end + 2 < start || tunnel.start > end + 2 {
+            let last = tunnel.end - 1;
+            if last < start || tunnel.start > end {
                 continue;
             }
-            let roof_light = [0, 1, 2].map(|c| {
-                let light = (lighting.ambient[c] as f32 + lighting.sun[c] as f32 * 0.85) / 255.0;
-                (128.0 * light).clamp(0.0, 255.0) as u8
-            });
-            let roof_thickness = if matches!(tunnel.style, TunnelStyle::Gallery(_)) {
-                GALLERY_ROOF
+            let from = tunnel.start.max(start);
+            let to = last.min(end);
+            if from >= to {
+                continue;
+            }
+            let path = road_path(track, (from, 0.0), (to, 0.0));
+            let caps = (from == tunnel.start, to == last);
+            let ground = track.ground_at(tunnel.start);
+            let lining = material(&tiled(&art.tunnel_lining(ground)));
+            let rock = material(&art.cliff(ground, tunnel.start as u64));
+            let concrete = material(&tiled(&art.concrete));
+            let stone = material(&tiled(&art.bridge_wall(ground)));
+            let key = hash(track.seed ^ 0x70e1, tunnel.start as u64, 0);
+            let inner = tunnel_knots(tunnel.style, key);
+            let crown = inner.iter().map(|knot| knot.up).fold(0.0, f32::max);
+            let dark = scale_rgb([128, 128, 128], TUNNEL_DARK * 2.0);
+            if let TunnelStyle::Gallery(open) = tunnel.style {
+                self.draw_gallery(renderer, kit, &path, caps, open, lining, dark);
             } else {
-                ROOF_CLEARANCE
-            };
-            for index in tunnel.start..tunnel.end - 1 {
-                let ground = art
-                    .ground(track.ground_at(index))
-                    .map(tiled)
-                    .unwrap_or(tiled(&art.rock_texture));
-                let anchor = track.sample(index);
-                let origin = world_to_psx(anchor.x, anchor.y, anchor.z);
-                renderer.set_object(origin, Mat3Fx12::IDENTITY);
-                let roof = |sample_index: usize, lateral: f32| {
-                    let sample = track.sample(sample_index);
-                    let (rx, rz) = sample.right();
-                    let (x, z) = (sample.x + rx * lateral, sample.z + rz * lateral);
-                    let y = (track.terrain(x, z).height + 0.05)
-                        .max(sample.y + TUNNEL_HEIGHT + roof_thickness);
-                    let position = world_to_psx(x, y, z);
-                    let along = if sample_index == index {
-                        0
-                    } else {
-                        (SAMPLE * ROOF_TEXELS) as u8
-                    };
-                    Point::new(
-                        Vec3i16::new(
-                            (position.x - origin.x) as i16,
-                            (position.y - origin.y) as i16,
-                            (position.z - origin.z) as i16,
-                        ),
-                        lighting.lit_by_beam(roof_light, x, z),
-                        (((lateral + TUNNEL_ROOF_HALF) * ROOF_TEXELS) as u8, along),
+                let width = PORTAL_HALF.max(track.half_width(tunnel.start) + FACADE_WING);
+                let outer = facade_knots(&inner, width, tunnel.style == TunnelStyle::Hewn);
+                let (surface, facade) = match tunnel.style {
+                    TunnelStyle::Hewn => (rock, rock),
+                    TunnelStyle::Arched => (lining, stone),
+                    _ => (lining, concrete),
+                };
+                kit.sweep(
+                    renderer,
+                    &path,
+                    &Sweep::new(
+                        Shape::Ring {
+                            inner: inner.clone(),
+                            outer: outer.clone(),
+                        },
+                        surface,
+                        PORTAL_TEXELS,
                     )
-                };
-                let spans = match tunnel.style {
-                    TunnelStyle::Gallery(open) => {
-                        let edge = track.half_width(index) + STRUCTURE_KERB;
-                        let eave = open * (edge + GALLERY_DEPTH + GALLERY_EAVE);
-                        [
-                            (-open * (edge + GALLERY_BACK + GALLERY_SPREAD), 0.0),
-                            (0.0, eave),
-                        ]
+                    .bias(ROAD_BIAS + 40)
+                    .tint(dark)
+                    .caps(false, false),
+                );
+                for (open, frame_index, toward) in
+                    [(caps.0, 0usize, -1.0f32), (caps.1, path.len() - 1, 1.0)]
+                {
+                    if !open {
+                        continue;
                     }
-                    _ => [(-TUNNEL_ROOF_HALF, 0.0), (0.0, TUNNEL_ROOF_HALF)],
-                };
-                for (left, right) in spans {
-                    let points = [
-                        roof(index, left),
-                        roof(index, right),
-                        roof(index + 1, left),
-                        roof(index + 1, right),
-                    ];
-                    renderer.polygon(&points, faded(&ground, anchor.x, anchor.z), GROUND_BIAS, 1);
+                    let mouth = &path[frame_index];
+                    let (fx, fz) = (-mouth.right.1, mouth.right.0);
+                    let floor = mouth.y + crown + ROOF_THICKNESS;
+                    let face_ground = |x: f32, z: f32| {
+                        let along = (x - mouth.x) * fx + (z - mouth.z) * fz;
+                        (kit.ground)(x - fx * along, z - fz * along).max(floor)
+                    };
+                    let face_kit = Kit {
+                        ground: &face_ground,
+                        ..*kit
+                    };
+                    let depth = if tunnel.style == TunnelStyle::Hewn {
+                        HEWN_LIP
+                    } else {
+                        FACADE_DEPTH
+                    };
+                    let reach = toward * depth;
+                    let outside = Frame {
+                        x: mouth.x + fx * reach,
+                        z: mouth.z + fz * reach,
+                        ..*mouth
+                    };
+                    let mut face = vec![outside, *mouth];
+                    if toward > 0.0 {
+                        face.reverse();
+                    }
+                    let mut slab = Sweep::new(
+                        Shape::Ring {
+                            inner: inner.clone(),
+                            outer: outer.clone(),
+                        },
+                        facade,
+                        FACADE_TEXELS,
+                    )
+                    .bias(ROAD_BIAS + 50)
+                    .caps(toward < 0.0, toward > 0.0);
+                    slab.outer_faces = true;
+                    face_kit.sweep(renderer, &face, &slab);
+                    if tunnel.style != TunnelStyle::Hewn {
+                        let cornice = vec![
+                            Knot::ground(0.0, -width - CORNICE_OVERHANG, -CORNICE_HEIGHT),
+                            Knot::ground(0.0, -width - CORNICE_OVERHANG, CORNICE_HEIGHT),
+                            Knot::ground(0.0, width + CORNICE_OVERHANG, CORNICE_HEIGHT),
+                            Knot::ground(0.0, width + CORNICE_OVERHANG, -CORNICE_HEIGHT),
+                        ];
+                        let ledge = Frame {
+                            x: mouth.x + fx * toward * (depth + CORNICE_OVERHANG),
+                            z: mouth.z + fz * toward * (depth + CORNICE_OVERHANG),
+                            road: None,
+                            y: mouth.y,
+                            ..*mouth
+                        };
+                        let base = Frame {
+                            road: None,
+                            ..*mouth
+                        };
+                        face_kit.sweep(
+                            renderer,
+                            &[base, ledge],
+                            &Sweep::new(Shape::Loop(cornice), facade, FACADE_TEXELS)
+                                .bias(ROAD_BIAS + 45),
+                        );
+                    }
                 }
             }
-            for (index, facing) in [(tunnel.start, -1.0f32), (tunnel.end - 1, 1.0)] {
-                if index < start || index > end {
-                    continue;
-                }
-                let rock = tiled(&art.tunnel_lining(track.ground_at(index)));
-                let portal_top = tunnel.cover + 1.0;
-                let sample = track.sample(index);
-                let (fx, fz) = sample.forward();
-                let (rx, rz) = sample.right();
-                let half = track.half_width(index) + STRUCTURE_KERB;
-                let face = |lateral: f32, up: f32| {
-                    (
-                        sample.x + rx * lateral + fx * facing * 0.2,
-                        sample.y + up,
-                        sample.z + rz * lateral + fz * facing * 0.2,
-                    )
-                };
-                let origin = world_to_psx(sample.x, sample.y, sample.z);
-                renderer.set_object(origin, Mat3Fx12::IDENTITY);
-                let local = |(x, y, z): (f32, f32, f32)| {
-                    let position = world_to_psx(x, y, z);
-                    Vec3i16::new(
-                        (position.x - origin.x) as i16,
-                        (position.y - origin.y) as i16,
-                        (position.z - origin.z) as i16,
-                    )
-                };
-                let concrete = [0, 1, 2].map(|c| {
-                    let light =
-                        (lighting.ambient[c] as f32 + lighting.sun[c] as f32 * 0.85) / 255.0;
-                    (128.0 * light).clamp(0.0, 255.0) as u8
+            let lamp = [255, 236, 190];
+            for index in
+                (from..to).filter(|index| (index - tunnel.start) % LAMP_EVERY == LAMP_EVERY / 2)
+            {
+                let frame = &road_path(track, (index, 0.0), (index + 1, 0.0))[0];
+                let up = match tunnel.style {
+                    TunnelStyle::Gallery(_) => TUNNEL_HEIGHT,
+                    _ => crown,
+                } - LAMP_DROP;
+                let base = kit.place(frame, &Knot::road(0.0, 0.0, up));
+                let heading = (-frame.right.1).atan2(frame.right.0);
+                kit.block(
+                    renderer,
+                    base,
+                    heading,
+                    (LAMP_SIZE.0, LAMP_SIZE.1, LAMP_SIZE.2),
+                    &Sweep::new(Shape::Strip(Vec::new()), Surface::gouraud(), 1.0)
+                        .tint(lamp)
+                        .glow()
+                        .bias(ROAD_BIAS + 20),
+                );
+            }
+            let roof_ground = |x: f32, z: f32| {
+                let floor = track.terrain(x, z).road.map_or(f32::MIN, |road| {
+                    track.ground(road.index, road.t, 0.0) + crown + ROOF_THICKNESS
                 });
-                let uv = |lateral: f32, up: f32| {
-                    (
-                        ((lateral + PORTAL_HALF) * FACADE_TEXELS).clamp(0.0, 255.0) as u8,
-                        ((portal_top - up) * FACADE_TEXELS).clamp(0.0, 255.0) as u8,
-                    )
-                };
-                let mut pieces: Vec<[(f32, f32); 4]> = Vec::new();
-                let block = |left: f32, right: f32, bottom: f32, top: f32| {
-                    [(left, top), (right, top), (left, bottom), (right, bottom)]
-                };
-                match tunnel.style {
-                    TunnelStyle::Square => {
-                        pieces.push(block(-PORTAL_HALF, -half, -1.0, portal_top));
-                        pieces.push(block(half, PORTAL_HALF, -1.0, portal_top));
-                        pieces.push(block(-half, half, TUNNEL_HEIGHT, portal_top));
-                    }
-                    TunnelStyle::Arched => {
-                        pieces.push(block(-PORTAL_HALF, -half, -1.0, portal_top));
-                        pieces.push(block(half, PORTAL_HALF, -1.0, portal_top));
-                        let profile = tunnel_profile(TunnelStyle::Arched);
-                        for pair in profile[1..profile.len() - 1].windows(2) {
-                            let ((a_side, a_up), (b_side, b_up)) = (pair[0], pair[1]);
-                            pieces.push([
-                                (a_side * half, portal_top),
-                                (b_side * half, portal_top),
-                                (a_side * half, a_up),
-                                (b_side * half, b_up),
-                            ]);
-                        }
-                    }
-                    TunnelStyle::Gallery(_) => {}
-                }
-                for piece in pieces {
-                    let [a, b, c, d] = if facing < 0.0 {
-                        piece
-                    } else {
-                        [piece[1], piece[0], piece[3], piece[2]]
-                    };
-                    let points = [a, b, c, d].map(|(lateral, up)| {
-                        Point::new(local(face(lateral, up)), concrete, uv(lateral, up))
-                    });
-                    renderer.polygon(&points, faded(&rock, sample.x, sample.z), ROAD_BIAS + 60, 1);
+                (kit.ground)(x, z).max(floor)
+            };
+            let roof_kit = Kit {
+                track,
+                lighting: kit.lighting,
+                eye: kit.eye,
+                ground: &roof_ground,
+            };
+            let span = |edge: f32, offset: f32| Knot::ground(edge, offset, ROOF_LIFT);
+            let reach = ROOF_SPREAD;
+            let portals: Vec<Vec<Frame>> = [
+                (from == tunnel.start, from, (from + ROOF_PORTAL).min(to)),
+                (to == last, to.saturating_sub(ROOF_PORTAL).max(from), to),
+            ]
+            .into_iter()
+            .filter(|&(open, first, end)| open && end > first)
+            .map(|(_, first, end)| road_path(track, (first, 0.0), (end, 0.0)))
+            .collect();
+            let knots: Vec<Knot> = match tunnel.style {
+                TunnelStyle::Gallery(open) => (0..=ROOF_STEPS)
+                    .map(|step| {
+                        let t = step as f32 / ROOF_STEPS as f32;
+                        span(-open, -open * (STRUCTURE_KERB + GALLERY_BACK + reach * t))
+                    })
+                    .collect(),
+                _ => (0..=ROOF_STEPS * 2)
+                    .map(|step| {
+                        let t = step as f32 / ROOF_STEPS as f32 - 1.0;
+                        span(t.signum(), t * reach + t.signum() * STRUCTURE_KERB)
+                    })
+                    .collect(),
+            };
+            let surface = art
+                .ground(ground)
+                .map(tiled)
+                .map_or(rock, |image| material(&image));
+            let roof =
+                Sweep::new(Shape::Strip(knots), surface, ROOF_TEXELS).bias(LANDSCAPE_BIAS + 20);
+            if matches!(tunnel.style, TunnelStyle::Gallery(_)) {
+                roof_kit.sweep(renderer, &path, &roof);
+            } else {
+                for portal in &portals {
+                    roof_kit.sweep(renderer, portal, &roof);
                 }
             }
         }
@@ -1127,136 +1234,100 @@ impl World {
     fn draw_gallery(
         &self,
         renderer: &mut Renderer,
-        track: &Track,
-        tunnel: &Tunnel,
+        kit: &Kit,
+        path: &[Frame],
+        caps: (bool, bool),
         open: f32,
-        surface: Surface,
-        lighting: Lighting,
-        window: (usize, usize),
+        lining: Surface,
+        dark: Rgb,
     ) {
-        let concrete = |x: f32, z: f32, shade: f32| {
-            let base = [0, 1, 2].map(|c| {
-                let light = (lighting.ambient[c] as f32 + lighting.sun[c] as f32 * shade) / 255.0;
-                (128.0 * light).clamp(0.0, 255.0) as u8
-            });
-            lighting.lit_by_beam(base, x, z)
-        };
-        let extruder = Extruder {
-            track,
-            texels: PORTAL_TEXELS,
-            light: &concrete,
-        };
-        let last = tunnel.end - 1;
-        let length = (last - tunnel.start) as f32 * SAMPLE;
-        let at = |metres: f32| along(track, tunnel.start, metres);
-        let whole = (at(0.0), (last, 0.0));
-        let (wall, face) = (STRUCTURE_KERB, STRUCTURE_KERB + GALLERY_DEPTH);
-        let lintel = TUNNEL_HEIGHT - GALLERY_LINTEL;
+        let near = |offset: f32, up: f32| Knot::road(-open, -open * offset, up);
+        let far = |offset: f32, up: f32| Knot::road(open, open * offset, up);
         let roof = TUNNEL_HEIGHT + GALLERY_ROOF;
-        let shown = ((window.0, 0.0), (window.1, 0.0));
-        let mut draw = |span: ((usize, f32), (usize, f32)), section: Section, faces: &[Face]| {
-            let from = if span.0 < shown.0 { shown.0 } else { span.0 };
-            let to = if span.1 > shown.1 { shown.1 } else { span.1 };
-            if from >= to {
-                return;
-            }
-            let kept: Vec<Face> = faces
-                .iter()
-                .copied()
-                .filter(|&face| {
-                    (face != Face::Start || from == span.0) && (face != Face::End || to == span.1)
-                })
-                .collect();
-            extruder.extrude(
-                renderer,
-                (from, to),
-                section,
-                &kept,
-                surface,
-                ROAD_BIAS + 30,
-            );
+        let lintel = TUNNEL_HEIGHT - GALLERY_LINTEL;
+        let (wall, face) = (STRUCTURE_KERB, STRUCTURE_KERB + GALLERY_DEPTH);
+        let inner = vec![
+            near(wall, 0.0),
+            near(wall, TUNNEL_HEIGHT),
+            far(wall, TUNNEL_HEIGHT),
+        ];
+        let outer = vec![
+            near(wall + GALLERY_BACK, -1.0),
+            near(wall + GALLERY_BACK, roof),
+            far(face + GALLERY_EAVE, roof),
+        ];
+        kit.sweep(
+            renderer,
+            path,
+            &Sweep::new(Shape::Ring { inner, outer }, lining, PORTAL_TEXELS)
+                .bias(ROAD_BIAS + 40)
+                .tint(scale_rgb(dark, GALLERY_LIGHT))
+                .caps(caps.0, caps.1),
+        );
+        let solid = |knots: Vec<Knot>| {
+            Sweep::new(Shape::Loop(knots), lining, PORTAL_TEXELS)
+                .bias(ROAD_BIAS + 30)
+                .tint(scale_rgb(dark, GALLERY_LIGHT))
+                .caps(caps.0, caps.1)
         };
-        draw(
-            whole,
-            Section {
-                side: open,
-                inner: wall,
-                outer: face,
-                inner_bottom: 0.0,
-                outer_bottom: -GALLERY_FOOTING,
-                top: GALLERY_PARAPET,
-            },
-            &[Face::Inner, Face::Top, Face::Outer, Face::Start, Face::End],
+        kit.sweep(
+            renderer,
+            path,
+            &solid(vec![
+                far(wall, 0.0),
+                far(wall, GALLERY_PARAPET),
+                far(face, GALLERY_PARAPET),
+                far(face, -GALLERY_FOOTING),
+            ]),
         );
-        draw(
-            whole,
-            Section::block(open, wall, face, lintel, roof),
-            &[
-                Face::Inner,
-                Face::Outer,
-                Face::Bottom,
-                Face::Start,
-                Face::End,
-            ],
+        kit.sweep(
+            renderer,
+            path,
+            &solid(vec![
+                far(wall, lintel),
+                far(wall, TUNNEL_HEIGHT),
+                far(face + GALLERY_EAVE, roof),
+                far(face + GALLERY_EAVE, roof - GALLERY_EAVE_DEPTH),
+                far(face, lintel),
+            ]),
         );
-        draw(
-            whole,
-            Section::block(
-                open,
-                face,
-                face + GALLERY_EAVE,
-                roof - GALLERY_EAVE_DEPTH,
-                roof,
-            ),
-            &[Face::Outer, Face::Bottom, Face::Start, Face::End],
-        );
-        let bay = Section::block(open, wall, face, GALLERY_PARAPET, lintel);
-        let bay_faces = [Face::Inner, Face::Outer, Face::Start, Face::End];
-        draw((at(0.0), at(GALLERY_BAY)), bay, &bay_faces);
-        draw((at(length - GALLERY_BAY), whole.1), bay, &bay_faces);
-        let inside = length - 2.0 * GALLERY_BAY;
-        let windows = (inside / GALLERY_PILLAR_SPACING).round().max(1.0);
-        let spacing = inside / windows;
-        for pillar in 1..windows as usize {
-            let centre = GALLERY_BAY + spacing * pillar as f32;
-            draw(
-                (
-                    at(centre - GALLERY_PILLAR * 0.5),
-                    at(centre + GALLERY_PILLAR * 0.5),
-                ),
-                bay,
-                &bay_faces,
+        let track = kit.track;
+        let length: f32 = path
+            .windows(2)
+            .map(|pair| (pair[1].x - pair[0].x).hypot(pair[1].z - pair[0].z))
+            .sum();
+        let (Some((first, _)), Some((last, _))) = (path[0].road, path[path.len() - 1].road) else {
+            return;
+        };
+        let pillars = (length / GALLERY_PILLAR_SPACING).round().max(1.0) as usize;
+        for pillar in 0..=pillars {
+            let centre = length * pillar as f32 / pillars as f32;
+            let clear = |metres: f32| {
+                let (index, t) = along(track, first, metres.clamp(0.0, length));
+                if index >= last {
+                    (last, 0.0)
+                } else {
+                    (index, t)
+                }
+            };
+            let span = (
+                clear(centre - GALLERY_PILLAR * 0.5),
+                clear(centre + GALLERY_PILLAR * 0.5),
             );
-        }
-        let span_half = track.half_width(tunnel.start);
-        for (from, to) in [(0.0, GALLERY_PORTAL), (length - GALLERY_PORTAL, length)] {
-            let span = (at(from), if to >= length { whole.1 } else { at(to) });
-            let (sample, side) = (track.sample(span.0 .0), -open);
-            let back = span_half + STRUCTURE_KERB + GALLERY_BACK;
-            let (x, z) = sample.offset(side * back);
-            let pier_top = (track.terrain(x, z).height - sample.y).max(roof);
-            draw(
-                span,
-                Section {
-                    side,
-                    inner: STRUCTURE_KERB - GALLERY_PIER_PROUD,
-                    outer: STRUCTURE_KERB + GALLERY_BACK,
-                    inner_bottom: 0.0,
-                    outer_bottom: -1.0,
-                    top: pier_top,
-                },
-                &[Face::Inner, Face::Top, Face::Start, Face::End],
-            );
-            draw(
-                span,
-                Section::block(
-                    open,
-                    -(2.0 * span_half + STRUCTURE_KERB),
-                    wall,
-                    lintel,
-                    roof,
-                ),
-                &[Face::Bottom, Face::Start, Face::End],
+            if span.0 >= span.1 {
+                continue;
+            }
+            let posts = road_path(track, span.0, span.1);
+            kit.sweep(
+                renderer,
+                &posts,
+                &solid(vec![
+                    far(wall, GALLERY_PARAPET),
+                    far(wall, lintel),
+                    far(face, lintel),
+                    far(face, GALLERY_PARAPET),
+                ])
+                .caps(true, true),
             );
         }
     }
@@ -1397,219 +1468,604 @@ impl World {
         }
     }
 
-    fn draw_dams(
+    fn draw_pieces(
         &self,
         renderer: &mut Renderer,
         art: &Art,
-        track: &Track,
-        window: (usize, usize),
-        lighting: Lighting,
-        faded: &dyn Fn(&Image, f32, f32) -> Surface,
+        kit: &Kit,
+        camera: &Camera,
+        material: &dyn Fn(&Image) -> Surface,
     ) {
-        let (start, end) = window;
-        let concrete = tiled(&art.concrete);
-        let sun = lighting.sun_direction;
-        for dam in &track.dams {
-            if dam.last < start || dam.first > end {
-                continue;
-            }
-            let surface = faded(&concrete, dam.x, dam.z);
-            let (fx, fz) = dam.forward;
-            let (nx, nz) = (fz * dam.side, -fx * dam.side);
-            let facing = (nx * sun[0] + nz * sun[2]).max(0.0);
-            let base = [0, 1, 2].map(|c| {
-                let light =
-                    (lighting.ambient[c] as f32 + lighting.sun[c] as f32 * (0.4 + facing)) / 255.0;
-                (128.0 * light).clamp(0.0, 255.0) as u8
-            });
-            let bottom = dam.road_y - dam.depth - 1.0;
-            for index in dam.first.max(start)..dam.last.min(end) {
-                let anchor = track.sample(index);
-                let origin = world_to_psx(anchor.x, anchor.y, anchor.z);
-                renderer.set_object(origin, Mat3Fx12::IDENTITY);
-                let edge = |sample_index: usize| {
-                    let sample = track.sample(sample_index);
-                    let lateral = dam.side * track.shoulder(sample_index);
-                    let (x, z) = sample.offset(lateral);
-                    (x, z, track.ground(sample_index, 0.0, lateral))
-                };
-                let (a, b) = (edge(index), edge(index + 1));
-                let u0 = if (index - dam.first) % 2 == 0 {
-                    0u8
-                } else {
-                    32
-                };
-                let u1 = u0 + (SAMPLE * DAM_TEXELS) as u8 - 1;
-                let point = |(x, z, top): (f32, f32, f32), y: f32, u: u8| {
-                    let position = world_to_psx(x, y, z);
-                    Point::new(
-                        Vec3i16::new(
-                            (position.x - origin.x) as i16,
-                            (position.y - origin.y) as i16,
-                            (position.z - origin.z) as i16,
-                        ),
-                        lighting.lit_by_beam(base, x, z),
-                        (u, ((top - y) * DAM_TEXELS).clamp(0.0, 255.0) as u8),
-                    )
-                };
-                for band in 0..DAM_BANDS {
-                    let level = |top: f32, step: usize| {
-                        top + (bottom - top) * step as f32 / DAM_BANDS as f32
+        let track = kit.track;
+        let night = (1.0 - kit.lighting.daylight * 2.0).clamp(0.0, 1.0);
+        let distance = |piece: &&Piece| (piece.x - camera.x).hypot(piece.z - camera.z);
+        let mut pieces: Vec<&Piece> = track
+            .pieces
+            .iter()
+            .filter(|piece| distance(piece) <= PIECE_RANGE)
+            .collect();
+        pieces.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
+        for piece in pieces {
+            let surface = |image: &Image| material(&tiled(image));
+            let (fx, fz) = (piece.heading.sin(), piece.heading.cos());
+            let (rx, rz) = (fz, -fx);
+            let at = |across: f32, along: f32, up: f32| {
+                [
+                    piece.x + rx * across + fx * along,
+                    piece.y + up,
+                    piece.z + rz * across + fz * along,
+                ]
+            };
+            let solid = |surface: Surface| {
+                Sweep::new(Shape::Strip(Vec::new()), surface, PIECE_TEXELS).bias(PIECE_BIAS)
+            };
+            let local = Local::at(renderer, at(0.0, 0.0, PIECE_CENTRE));
+            let (dx, dz) = (camera.x - piece.x, camera.z - piece.z);
+            let nearest = at(
+                (dx * rx + dz * rz).clamp(-piece.width * 0.5, piece.width * 0.5),
+                (dx * fx + dz * fz).clamp(-piece.depth * 0.5, piece.depth * 0.5),
+                PIECE_CENTRE,
+            );
+            let depth = renderer.depth_of(local.point(nearest)).max(PIECE_NEAREST);
+            renderer.begin_group(depth as u32);
+            let eye_along = dx * fx + dz * fz;
+            let eye_up = camera.y - piece.y;
+            let layer = |step: i32| PIECE_BIAS - PIECE_LAYER * step;
+            match piece.kind {
+                PieceKind::House { storeys } => {
+                    let wall_height = HOUSE_STOREY * storeys as f32;
+                    let choice =
+                        (hash(piece.key, 1, 0) % (art.house_walls.len() as u64 + 1)) as usize;
+                    let walls = surface(art.house_walls.get(choice).unwrap_or(&art.stone_wall));
+                    let (half_width, half_depth) = (piece.width * 0.5, piece.depth * 0.5);
+                    kit.block(
+                        renderer,
+                        at(0.0, 0.0, -HOUSE_FOOTING),
+                        piece.heading,
+                        (half_width, half_depth, wall_height + HOUSE_FOOTING),
+                        &solid(walls).bias(layer(2)),
+                    );
+                    let top = wall_height + HOUSE_SLAB;
+                    let ridge = top + HOUSE_PITCH * half_depth;
+                    let eave_top = top - HOUSE_PITCH * HOUSE_EAVE;
+                    let eave_bottom = eave_top - HOUSE_SLAB;
+                    let gable = |across: f32| at(across, 0.0, 0.0);
+                    let path = straight_path(
+                        gable(-half_width - HOUSE_EAVE),
+                        gable(half_width + HOUSE_EAVE),
+                        half_depth,
+                    );
+                    let tile = &art.house_roofs
+                        [(hash(piece.key, 2, 0) % art.house_roofs.len() as u64) as usize];
+                    let roof = surface(tile);
+                    kit.sweep(
+                        renderer,
+                        &path,
+                        &Sweep::new(
+                            Shape::Strip(vec![
+                                Knot::road(-1.0, -HOUSE_EAVE, eave_bottom),
+                                Knot::road(-1.0, 0.0, wall_height),
+                                Knot::road(1.0, 0.0, wall_height),
+                                Knot::road(1.0, HOUSE_EAVE, eave_bottom),
+                            ]),
+                            roof,
+                            PIECE_TEXELS,
+                        )
+                        .bias(layer(1)),
+                    );
+                    kit.sweep(
+                        renderer,
+                        &path,
+                        &Sweep::new(
+                            Shape::Shell(vec![
+                                Knot::road(-1.0, -HOUSE_EAVE, eave_bottom),
+                                Knot::road(-1.0, -HOUSE_EAVE, eave_top),
+                                Knot::road(0.0, 0.0, ridge),
+                                Knot::road(1.0, HOUSE_EAVE, eave_top),
+                                Knot::road(1.0, HOUSE_EAVE, eave_bottom),
+                            ]),
+                            roof,
+                            PIECE_TEXELS,
+                        )
+                        .bias(layer(4)),
+                    );
+                    let gables = Shape::Loop(vec![
+                        Knot::road(-1.0, 0.0, wall_height),
+                        Knot::road(0.0, 0.0, ridge - HOUSE_SLAB),
+                        Knot::road(1.0, 0.0, wall_height),
+                    ]);
+                    let gable_path =
+                        straight_path(gable(-half_width), gable(half_width), half_depth);
+                    kit.sweep(
+                        renderer,
+                        &gable_path,
+                        &Sweep::new(gables, walls, PIECE_TEXELS).bias(layer(1)),
+                    );
+                    let chimney = (hash_float(piece.key, 3, 0) - 0.5) * piece.width * 0.6;
+                    let chimney_along = half_depth * 0.4;
+                    let slope = |along: f32| ridge - HOUSE_PITCH * along.abs();
+                    let base = at(chimney, chimney_along, 0.0);
+                    let corner = |across: f32, along: f32, up: f32| {
+                        let point = at(chimney + across, chimney_along + along, up);
+                        [0, 1, 2].map(|axis| point[axis] - base[axis])
                     };
-                    let points = [
-                        point(a, level(a.2, band), u0),
-                        point(b, level(b.2, band), u1),
-                        point(a, level(a.2, band + 1), u0),
-                        point(b, level(b.2, band + 1), u1),
-                    ];
-                    renderer.polygon(&points, surface, GROUND_BIAS - 40, 1);
+                    let square = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+                        .map(|(a, b)| (a * HOUSE_CHIMNEY, b * HOUSE_CHIMNEY));
+                    let bottom = square.map(|(across, along)| {
+                        corner(across, along, slope(chimney_along + along) - HOUSE_SLAB)
+                    });
+                    let crown = square
+                        .map(|(across, along)| corner(across, along, ridge + HOUSE_CHIMNEY_RISE));
+                    let in_view = eye_along > 0.0 && eye_up > slope(eye_along);
+                    kit.prism(
+                        renderer,
+                        base,
+                        &bottom,
+                        &crown,
+                        &[],
+                        &solid(surface(&art.stone_wall)).bias(layer(if in_view { 5 } else { 0 })),
+                    );
+                    let door = house_door(piece);
+                    let front = -half_depth - HOUSE_PROUD;
+                    let pick = |family: &Vec<Image>, salt: u64| {
+                        family[(hash(piece.key, salt, 0) % family.len() as u64) as usize]
+                    };
+                    let door_image = pick(&art.doors, 5);
+                    let window_image = pick(&art.windows, 6);
+                    let glow = lerp_rgb([128, 128, 128], HOUSE_WINDOW_NIGHT, night);
+                    let panel = |renderer: &mut Renderer,
+                                 across: f32,
+                                 up: f32,
+                                 size: (f32, f32),
+                                 image: &Image,
+                                 tint: Rgb,
+                                 lit: bool| {
+                        let corner = |dx: f32, dy: f32| at(across + dx, front, up + dy);
+                        let corners = [
+                            corner(-size.0, size.1),
+                            corner(size.0, size.1),
+                            corner(-size.0, 0.0),
+                            corner(size.0, 0.0),
+                        ];
+                        let local = Local::at(renderer, corners[2]);
+                        let (u0, v0) = (image.u, image.v);
+                        let (u1, v1) = (u0 + image.width - 1, v0 + image.height - 1);
+                        let uvs = [(u0, v0), (u1, v0), (u0, v1), (u1, v1)];
+                        let light = if lit {
+                            tint
+                        } else {
+                            kit.lighting.lit_by_beam(
+                                structure_lit(&kit.lighting, 0.9, tint),
+                                corners[0][0],
+                                corners[0][2],
+                            )
+                        };
+                        let points = [0, 1, 2, 3].map(|corner| {
+                            Point::new(local.point(corners[corner]), light, uvs[corner])
+                        });
+                        let distance = (corners[0][0] - camera.x).hypot(corners[0][2] - camera.z);
+                        let surface = Surface::textured(
+                            band_image(image, fog_band(fog_amount(distance))).texture,
+                        )
+                        .tinted(light);
+                        if !renderer.backface(&points) {
+                            renderer.polygon(&points, surface, layer(3), 1);
+                        }
+                    };
+                    panel(
+                        renderer,
+                        door,
+                        0.0,
+                        (0.55, 2.1),
+                        &door_image,
+                        [128, 128, 128],
+                        false,
+                    );
+                    for storey in 0..storeys {
+                        for slot in [-1.0f32, 1.0] {
+                            let across = slot * piece.width * 0.28;
+                            if (across - door).abs() < 1.3 && storey == 0 {
+                                continue;
+                            }
+                            let up = 0.9 + storey as f32 * HOUSE_STOREY;
+                            let tint = if night > 0.3 { glow } else { [128, 128, 128] };
+                            panel(
+                                renderer,
+                                across,
+                                up,
+                                (0.5, 1.2),
+                                &window_image,
+                                tint,
+                                night > 0.3,
+                            );
+                        }
+                    }
                 }
+                PieceKind::Temple { tiers } => {
+                    let stone = surface(&art.temple_stone);
+                    let tier_height = TEMPLE_TIER;
+                    let tiers = tiers as usize;
+                    let count = tiers + 1;
+                    let eye = camera.y - piece.y;
+                    let in_front =
+                        (camera.x - piece.x) * fx + (camera.z - piece.z) * fz < -piece.width * 0.5;
+                    let below_eye = (0..count)
+                        .filter(|&tier| tier as f32 * tier_height <= eye)
+                        .count();
+                    let steps = tiers * TEMPLE_STEPS;
+                    let base = if in_front { 0 } else { steps + 1 };
+                    let stairs = if in_front { 2 * count + 1 } else { 0 };
+                    let rank = |tier: usize| base + 2 * stack_rank(tier, count, below_eye);
+                    for tier in 0..tiers {
+                        let shrink = 1.0 - tier as f32 / tiers as f32 * TEMPLE_TAPER;
+                        let half = piece.width * 0.5 * shrink;
+                        kit.block(
+                            renderer,
+                            at(0.0, 0.0, tier as f32 * tier_height - 0.5),
+                            piece.heading,
+                            (half, half, tier_height + 0.5),
+                            &solid(stone).bias(layer(rank(tier) as i32)),
+                        );
+                    }
+                    let top = tiers as f32 * tier_height;
+                    let shrine = piece.width * 0.5 * (1.0 - TEMPLE_TAPER) * 0.7;
+                    kit.block(
+                        renderer,
+                        at(0.0, 0.0, top),
+                        piece.heading,
+                        (shrine, shrine, TEMPLE_SHRINE),
+                        &solid(stone).bias(layer(rank(tiers) as i32)),
+                    );
+                    let door = if in_front {
+                        rank(tiers) + 1
+                    } else {
+                        rank(tiers) - 1
+                    };
+                    kit.block(
+                        renderer,
+                        at(0.0, -shrine - 0.05, top),
+                        piece.heading,
+                        (shrine * 0.35, 0.06, TEMPLE_SHRINE * 0.6),
+                        &solid(Surface::gouraud())
+                            .tint(TEMPLE_DOOR)
+                            .bias(layer(door as i32)),
+                    );
+                    let stair = piece.width * 0.12;
+                    let foot = piece.width * 0.5 + TEMPLE_STAIR_FOOT;
+                    let head = piece.width * 0.5 * (1.0 - TEMPLE_TAPER);
+                    let tread = (foot - head) / steps as f32;
+                    let riser = top / steps as f32;
+                    for step in 0..steps {
+                        let front = foot - step as f32 * tread;
+                        let rise = (step + 1) as f32 * riser;
+                        kit.block(
+                            renderer,
+                            at(0.0, -(front - tread * 0.5), -0.5),
+                            piece.heading,
+                            (stair, tread * 0.5, rise + 0.5),
+                            &solid(stone)
+                                .tint(scale_rgb([128, 128, 128], TEMPLE_STAIR_SHADE))
+                                .bias(layer((stairs + steps - 1 - step) as i32)),
+                        );
+                    }
+                }
+                PieceKind::Hoodoo { height } => {
+                    let rock = surface(&art.cliff(Ground::Earth, piece.key));
+                    let count = HOODOO_DRUMS + 1;
+                    let rise = (height + 1.0) / HOODOO_DRUMS as f32;
+                    let bottom_of = |drum: usize| drum as f32 * rise - 1.0;
+                    let eye = camera.y - piece.y;
+                    let below_eye = (0..count).filter(|&drum| bottom_of(drum) <= eye).count();
+                    let ring = |drum: usize, salt: u64, scale: f32, up: f32| -> Vec<[f32; 3]> {
+                        let twist = piece.heading + hash_float(piece.key, drum as u64, 2) * 0.6;
+                        (0..HOODOO_SIDES)
+                            .map(|side| {
+                                let angle = twist
+                                    + side as f32 / HOODOO_SIDES as f32 * std::f32::consts::TAU;
+                                let rough = 1.0
+                                    - HOODOO_ROUGH
+                                        * hash_float(piece.key, (drum * 16 + side) as u64, salt);
+                                [
+                                    angle.sin() * piece.width * 0.5 * scale * rough,
+                                    up,
+                                    angle.cos() * piece.depth * 0.5 * scale * rough,
+                                ]
+                            })
+                            .collect()
+                    };
+                    for drum in 0..count {
+                        let capstone = drum == HOODOO_DRUMS;
+                        let t = drum as f32 / HOODOO_DRUMS as f32;
+                        let wobble = 0.85 + 0.3 * hash_float(piece.key, drum as u64, 1);
+                        let (size, taper, tall) = if capstone {
+                            (1.15, 0.8, piece.width * 0.35)
+                        } else {
+                            ((1.0 - t * 0.55) * wobble, HOODOO_TAPER, rise + 0.05)
+                        };
+                        kit.prism(
+                            renderer,
+                            at(0.0, 0.0, bottom_of(drum)),
+                            &ring(drum, 3, size, 0.0),
+                            &ring(drum, 4, size * taper, tall),
+                            &[],
+                            &solid(rock).bias(layer(stack_rank(drum, count, below_eye) as i32)),
+                        );
+                    }
+                }
+            }
+            renderer.end_group();
+            if piece.yard > 0.0 {
+                let stone = surface(&art.stone_wall);
+                self.draw_yard(renderer, kit, camera, piece, depth as u32, stone);
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn draw_yard(
+        &self,
+        renderer: &mut Renderer,
+        kit: &Kit,
+        camera: &Camera,
+        piece: &Piece,
+        house_depth: u32,
+        stone: Surface,
+    ) {
+        let (fx, fz) = (piece.heading.sin(), piece.heading.cos());
+        let (rx, rz) = (fz, -fx);
+        let at = |across: f32, along: f32, up: f32| {
+            [
+                piece.x + rx * across + fx * along,
+                piece.y + up,
+                piece.z + rz * across + fz * along,
+            ]
+        };
+        let (dx, dz) = (camera.x - piece.x, camera.z - piece.z);
+        let (eye_across, eye_along) = (dx * rx + dz * rz, dx * fx + dz * fz);
+        let (half_width, half_depth) = (piece.width * 0.5, piece.depth * 0.5);
+        let (outer_x, outer_z) = (half_width + piece.yard, half_depth + piece.yard);
+        let (inner_x, inner_z) = (outer_x - YARD_WALL_THICKNESS, outer_z - YARD_WALL_THICKNESS);
+        let (clear_x, clear_z) = (half_width + HOUSE_EAVE, half_depth + HOUSE_EAVE);
+        let door = house_door(piece);
+        let (gate_left, gate_right) = (door - YARD_GATE, door + YARD_GATE);
+        let walls = [
+            (
+                vec![
+                    (inner_x, -inner_z),
+                    (inner_x, inner_z),
+                    (outer_x, outer_z),
+                    (outer_x, -outer_z),
+                ],
+                vec![1, 3],
+                eye_across > clear_x,
+                true,
+            ),
+            (
+                vec![
+                    (-inner_x, -inner_z),
+                    (-inner_x, inner_z),
+                    (-outer_x, outer_z),
+                    (-outer_x, -outer_z),
+                ],
+                vec![1, 3],
+                eye_across < -clear_x,
+                true,
+            ),
+            (
+                vec![
+                    (-inner_x, inner_z),
+                    (inner_x, inner_z),
+                    (outer_x, outer_z),
+                    (-outer_x, outer_z),
+                ],
+                vec![1, 3],
+                eye_along > clear_z,
+                true,
+            ),
+            (
+                vec![
+                    (-inner_x, -inner_z),
+                    (gate_left, -inner_z),
+                    (gate_left, -outer_z),
+                    (-outer_x, -outer_z),
+                ],
+                vec![3],
+                eye_along < -clear_z,
+                gate_left > -inner_x,
+            ),
+            (
+                vec![
+                    (gate_right, -inner_z),
+                    (inner_x, -inner_z),
+                    (outer_x, -outer_z),
+                    (gate_right, -outer_z),
+                ],
+                vec![1],
+                eye_along < -clear_z,
+                gate_right < inner_x,
+            ),
+        ];
+        let sweep = Sweep::new(Shape::Strip(Vec::new()), stone, PIECE_TEXELS);
+        for (corners, hidden, outside, present) in walls {
+            if !present {
+                continue;
+            }
+            let count = corners.len() as f32;
+            let centre = corners.iter().fold((0.0, 0.0), |sum, corner| {
+                (sum.0 + corner.0, sum.1 + corner.1)
+            });
+            let centre = (centre.0 / count, centre.1 / count);
+            let base = at(centre.0, centre.1, -YARD_WALL_SINK);
+            let offset = |(across, along): (f32, f32), up: f32| {
+                let point = at(across, along, up);
+                [0, 1, 2].map(|axis| point[axis] - base[axis])
+            };
+            let bottom: Vec<[f32; 3]> = corners
+                .iter()
+                .map(|&corner| offset(corner, -YARD_WALL_SINK))
+                .collect();
+            let top: Vec<[f32; 3]> = corners
+                .iter()
+                .map(|&corner| offset(corner, YARD_WALL_HEIGHT))
+                .collect();
+            let (low, high) = corners.iter().fold(
+                ((f32::MAX, f32::MAX), (f32::MIN, f32::MIN)),
+                |(low, high), corner| {
+                    (
+                        (low.0.min(corner.0), low.1.min(corner.1)),
+                        (high.0.max(corner.0), high.1.max(corner.1)),
+                    )
+                },
+            );
+            let nearest = at(
+                eye_across.clamp(low.0, high.0),
+                eye_along.clamp(low.1, high.1),
+                YARD_WALL_HEIGHT * 0.5,
+            );
+            let local = Local::at(renderer, base);
+            let own = renderer.depth_of(local.point(nearest)).max(PIECE_NEAREST) as u32;
+            let step = PIECE_LAYER as u32;
+            let depth = if outside {
+                own.min(house_depth.saturating_sub(step))
+            } else {
+                own.max(house_depth + step)
+            };
+            renderer.begin_group(depth);
+            kit.prism(renderer, base, &bottom, &top, &hidden, &sweep);
+            renderer.end_group();
+        }
+    }
+
+    fn draw_dams(
+        &self,
+        renderer: &mut Renderer,
+        art: &Art,
+        kit: &Kit,
+        window: (usize, usize),
+        material: &dyn Fn(&Image) -> Surface,
+    ) {
+        let track = kit.track;
+        let (start, end) = window;
+        let concrete = tiled(&art.concrete);
+        for dam in &track.dams {
+            if dam.last < start || dam.first > end {
+                continue;
+            }
+            let from = dam.first.max(start);
+            let to = dam.last.min(end);
+            if from >= to {
+                continue;
+            }
+            let path = road_path(track, (from, 0.0), (to, 0.0));
+            let surface = material(&concrete);
+            let shoulder = track.shoulder(dam.first) - track.half_width(dam.first);
+            let side = dam.side;
+            let drop = dam.depth + DAM_FOOT;
+            let knot = |offset: f32, up: f32| Knot::road(side, side * offset, up);
+            kit.sweep(
+                renderer,
+                &path,
+                &Sweep::new(
+                    Shape::Loop(vec![
+                        knot(shoulder, -drop),
+                        knot(shoulder, 0.0),
+                        knot(shoulder + DAM_CREST, 0.0),
+                        knot(shoulder + DAM_CREST + drop * DAM_BATTER, -drop),
+                    ]),
+                    surface,
+                    DAM_TEXELS,
+                )
+                .bias(LANDSCAPE_BIAS - 80)
+                .caps(from == dam.first, to == dam.last),
+            );
+        }
+    }
+
     fn draw_bridges(
         &self,
         renderer: &mut Renderer,
         art: &Art,
-        track: &Track,
+        kit: &Kit,
         window: (usize, usize),
-        lighting: Lighting,
-        faded: &dyn Fn(&Image, f32, f32) -> Surface,
+        material: &dyn Fn(&Image) -> Surface,
     ) {
+        let track = kit.track;
         let (start, end) = window;
-        let lit = |shade: f32| {
-            [0, 1, 2].map(|c| {
-                let light = (lighting.ambient[c] as f32 + lighting.sun[c] as f32 * shade) / 255.0;
-                (CONCRETE[c] as f32 * light).clamp(0.0, 255.0) as u8
-            })
-        };
-        let stone_lit = |shade: f32, x: f32, z: f32| {
-            let base = [0, 1, 2].map(|c| {
-                let light = (lighting.ambient[c] as f32 + lighting.sun[c] as f32 * shade) / 255.0;
-                (128.0 * light).clamp(0.0, 255.0) as u8
-            });
-            lighting.lit_by_beam(base, x, z)
-        };
-        let texel = |metres: f32| (metres * STONE_TEXELS).clamp(0.0, 255.0) as u8;
-        for index in start..end {
-            if !track.is_deck(index) {
+        let deck = |index: usize| track.is_deck(index) && track.humpback_at(index).is_none();
+        let mut index = start;
+        while index < end {
+            if !deck(index) {
+                index += 1;
                 continue;
             }
-            let humpback = track.humpback_at(index).is_some();
-            let ravine = humpback || track.spans_ravine(index) || track.spans_ravine(index + 1);
-            let stone = tiled(&if ravine {
-                art.bridge_wall(track.ground_at(index))
-            } else if hash(track.seed, index as u64 / 32, 5) & 1 == 0 {
+            let mut last = index;
+            while last + 1 < end && deck(last + 1) {
+                last += 1;
+            }
+            let run = (index, last + 1);
+            index = last + 1;
+            let caps = (
+                run.0 == start || !deck(run.0 - 1),
+                run.1 >= end || !deck(run.1),
+            );
+            let ravine = (run.0..=run.1).any(|near| track.spans_ravine(near));
+            let facing = tiled(&if ravine {
+                art.bridge_wall(track.ground_at(run.0))
+            } else if hash(track.seed, run.0 as u64 / 32, 5) & 1 == 0 {
                 art.metal_blue
             } else {
                 art.metal_red
             });
-            let pier = if ravine { stone } else { tiled(&art.concrete) };
-            let (a, b) = (track.sample(index), track.sample(index + 1));
-            let origin = world_to_psx(a.x, a.y, a.z);
-            renderer.set_object(origin, Mat3Fx12::IDENTITY);
-            let local = |x: f32, y: f32, z: f32| {
-                let position = world_to_psx(x, y, z);
-                Vec3i16::new(
-                    (position.x - origin.x) as i16,
-                    (position.y - origin.y) as i16,
-                    (position.z - origin.z) as i16,
-                )
-            };
-            let edge = |sample: &crate::track::Sample, sample_index: usize, side: f32| {
-                let lateral = (track.half_width(sample_index) + STRUCTURE_KERB) * side;
-                let (rx, rz) = sample.right();
-                let y = sample.y
-                    + track.side_height(sample_index, track.half_width(sample_index) * side);
-                (sample.x + rx * lateral, y, sample.z + rz * lateral)
-            };
-            let faces: &[(f32, f32, f32)] = if humpback {
-                &[]
-            } else {
-                &[(PARAPET, 0.0, 0.9), (0.0, -FASCIA, 0.6)]
-            };
+            let side_surface = material(&facing);
+            let concrete = material(&tiled(&art.concrete));
+            let path = road_path(track, (run.0, 0.0), (run.1, 0.0));
             for side in [-1.0f32, 1.0] {
-                let (ax, ay, az) = edge(&a, index, side);
-                let (bx, by, bz) = edge(&b, index + 1, side);
-                let span = texel(SAMPLE);
-                for &(top, bottom, shade) in faces {
-                    let height = texel(top - bottom);
-                    let points = [
-                        Point::new(local(ax, ay + top, az), stone_lit(shade, ax, az), (0, 0)),
-                        Point::new(local(bx, by + top, bz), stone_lit(shade, bx, bz), (span, 0)),
-                        Point::new(
-                            local(ax, ay + bottom, az),
-                            stone_lit(shade, ax, az),
-                            (0, height),
-                        ),
-                        Point::new(
-                            local(bx, by + bottom, bz),
-                            stone_lit(shade, bx, bz),
-                            (span, height),
-                        ),
-                    ];
-                    renderer.polygon(&points, faded(&stone, a.x, a.z), ROAD_BIAS + 20, 0);
-                }
-            }
-            if humpback {
-                continue;
-            }
-            let under = lit(0.25);
-            let ((lax, lay, laz), (rax, ray, raz)) = (edge(&a, index, -1.0), edge(&a, index, 1.0));
-            let ((lbx, lby, lbz), (rbx, rby, rbz)) =
-                (edge(&b, index + 1, -1.0), edge(&b, index + 1, 1.0));
-            let points = [
-                Point::new(local(lax, lay - FASCIA, laz), under, (0, 0)),
-                Point::new(local(rax, ray - FASCIA, raz), under, (0, 0)),
-                Point::new(local(lbx, lby - FASCIA, lbz), under, (0, 0)),
-                Point::new(local(rbx, rby - FASCIA, rbz), under, (0, 0)),
-            ];
-            renderer.polygon(&points, Surface::gouraud(), 0, 0);
-            if !index.is_multiple_of(PIER_SPACING) {
-                continue;
-            }
-            let (fx, fz) = a.forward();
-            let (rx, rz) = a.right();
-            let top = a.y - FASCIA;
-            for side in [-0.5f32, 0.5] {
-                let lateral = track.half_width(index) * side;
-                let (cx, cz) = (a.x + rx * lateral, a.z + rz * lateral);
-                let foot = self.landscape.height_at(track, cx, cz) - 0.3;
-                if foot >= top {
-                    continue;
-                }
-                let corner = |along: f32, across: f32, y: f32| {
-                    local(
-                        cx + fx * along + rx * across,
-                        y,
-                        cz + fz * along + rz * across,
+                let knot = |offset: f32, up: f32| Knot::road(side, side * offset, up);
+                kit.sweep(
+                    renderer,
+                    &path,
+                    &Sweep::new(
+                        Shape::Loop(vec![
+                            knot(0.0, -FASCIA),
+                            knot(0.0, PARAPET),
+                            knot(STRUCTURE_KERB + PARAPET_THICKNESS, PARAPET),
+                            knot(STRUCTURE_KERB + PARAPET_THICKNESS, -FASCIA),
+                        ]),
+                        side_surface,
+                        STONE_TEXELS,
                     )
-                };
-                let faces = [
-                    ((-1.0, -1.0), (-1.0, 1.0), 0.5),
-                    ((-1.0, 1.0), (1.0, 1.0), 0.8),
-                    ((1.0, 1.0), (1.0, -1.0), 0.5),
-                    ((1.0, -1.0), (-1.0, -1.0), 0.8),
-                ];
-                let width = texel(PIER_HALF * 2.0);
-                let height = ((top - foot) * PIER_TEXELS).clamp(1.0, 255.0) as u8;
-                for ((a0, c0), (a1, c1), shade) in faces {
-                    let color = stone_lit(shade, cx, cz);
-                    let (a0, c0, a1, c1) = (
-                        a0 * PIER_HALF,
-                        c0 * PIER_HALF,
-                        a1 * PIER_HALF,
-                        c1 * PIER_HALF,
+                    .bias(ROAD_BIAS + 20)
+                    .caps(caps.0, caps.1),
+                );
+            }
+            let underside = Shape::Strip(vec![
+                Knot::road(1.0, STRUCTURE_KERB, -FASCIA),
+                Knot::road(-1.0, -STRUCTURE_KERB, -FASCIA),
+            ]);
+            kit.sweep(
+                renderer,
+                &path,
+                &Sweep::new(underside, concrete, STONE_TEXELS)
+                    .tint(scale_rgb([128, 128, 128], 0.5))
+                    .bias(ROAD_BIAS + 30),
+            );
+            let pier = if ravine { side_surface } else { concrete };
+            for number in (run.0..run.1).filter(|number| number % PIER_SPACING == 0) {
+                let frame = &road_path(track, (number, 0.0), (number + 1, 0.0))[0];
+                let heading = (-frame.right.1).atan2(frame.right.0);
+                for edge in [-0.5f32, 0.5] {
+                    let top = kit.place(frame, &Knot::road(edge, 0.0, -FASCIA));
+                    let foot = (kit.ground)(top[0], top[2]) - PIER_SINK;
+                    if foot >= top[1] {
+                        continue;
+                    }
+                    kit.block(
+                        renderer,
+                        [top[0], foot, top[2]],
+                        heading,
+                        (PIER_HALF, PIER_HALF, top[1] - foot),
+                        &Sweep::new(Shape::Strip(Vec::new()), pier, PIER_TEXELS)
+                            .bias(ROAD_BIAS + 25),
                     );
-                    let points = [
-                        Point::new(corner(a0, c0, top), color, (0, 0)),
-                        Point::new(corner(a1, c1, top), color, (width, 0)),
-                        Point::new(corner(a0, c0, foot), color, (0, height)),
-                        Point::new(corner(a1, c1, foot), color, (width, height)),
-                    ];
-                    renderer.polygon(&points, faded(&pier, a.x, a.z), 0, 0);
                 }
             }
         }
@@ -1806,15 +2262,12 @@ impl World {
     ) {
         let shine = lerp_rgb(lighting.sky_horizon, lighting.sky_top, 0.3);
         let water = tiled(&art.water);
-        let water_tint = fog_tint(&water);
-        let water_at = |x: f32, z: f32, blend: bool| {
+        let water_tint = lighting.fog;
+        let water_at = |x: f32, z: f32| {
             let band = fog_band(fog_amount((x - camera.x).hypot(z - camera.z)));
-            let surface = Surface::textured(band_image(&water, band).texture).tinted(water_tint);
-            if blend {
-                surface.blended(BlendMode::Half)
-            } else {
-                surface
-            }
+            Surface::textured(band_image(&water, band).texture)
+                .tinted(water_tint)
+                .blended(BlendMode::AddQuarter)
         };
         let time = self.time;
         let ice = tiled(&art.ice);
@@ -1823,7 +2276,7 @@ impl World {
             let light = (lighting.ambient[c] as f32 + lighting.sun[c] as f32 * 0.9) / 255.0;
             (128.0 * light * ICE_SHADE[c]).clamp(0.0, 255.0) as u8
         });
-        let puddle_tint = scale_rgb(lerp_rgb(shine, LAKE_DEEP, 0.3), WATER_SHADE);
+        let puddle_tint = scale_rgb(shine, PUDDLE_SHEEN);
         let ripple = (time * PUDDLE_DRIFT).rem_euclid(64.0);
         let puddle_uv = |x: f32, z: f32| {
             (
@@ -1843,7 +2296,7 @@ impl World {
             let (look, tint) = if puddle.frozen {
                 (ice_surface, ice_tint)
             } else {
-                (water_at(puddle.x, puddle.z, true), puddle_tint)
+                (water_at(puddle.x, puddle.z), puddle_tint)
             };
             let (sin, cos) = puddle.heading.sin_cos();
             let rim = |step: usize| {
@@ -1946,7 +2399,11 @@ impl World {
         let (biome_a, biome_b, blend) = biomes.at(distance);
         let biome_index = if blend < 0.5 { biome_a } else { biome_b };
         if let Some(backdrop) = art.backdrop(biome_index) {
-            draw_backdrop(renderer, &backdrop, lighting.shade(), backdrop_band());
+            let tint = scale_rgb(
+                lerp_rgb([128, 128, 128], BACKDROP_DUSK, lighting.warmth),
+                lighting.shade(),
+            );
+            draw_backdrop(renderer, &backdrop, tint, backdrop_band());
             return;
         }
         let (style_a, style_b, t) = biomes.mix(distance, |b| b.horizon);
@@ -2076,8 +2533,7 @@ impl World {
                     track.shoulder(index)
                 }];
                 let mut offsets: Vec<f32> = outer.iter().rev().map(|offset| -offset).collect();
-                offsets.push(-half);
-                offsets.push(half);
+                offsets.extend(track.surface_nodes(index));
                 offsets.extend(outer);
                 let slope_light = 0.75 + sample.curvature.abs().min(0.05) * 2.0;
                 let mut row = Vec::with_capacity(offsets.len());
@@ -2098,7 +2554,18 @@ impl World {
                     };
                     let outward = lateral + lateral.signum();
                     let bank = track.side_height(index, outward) + sample.sink(outward) - height;
-                    let shade = (slope_light - bank * 0.35).clamp(0.35, 1.1);
+                    let along = if offset.abs() <= half + 0.01 && index > 0 {
+                        let level =
+                            |near: usize| track.sample(near).y + track.side_height(near, offset);
+                        (level(index + 1) - level(index - 1)) / (2.0 * SAMPLE)
+                    } else {
+                        0.0
+                    };
+                    let (fx, fz) = sample.forward();
+                    let toward_sun =
+                        lighting.sun_direction[0] * fx + lighting.sun_direction[2] * fz;
+                    let shade = (slope_light - bank * 0.35 - along * toward_sun * ALONG_SHADE)
+                        .clamp(0.35, 1.1);
                     row.push((local(x, sample.y + height, z), shade, height, x, z));
                     row_laterals.push(lateral);
                     row_wets.push(Corner {
@@ -2149,13 +2616,19 @@ impl World {
                     Choice::Mix(mix) => mix,
                 };
                 let (first, second) = (&BIOMES[a], &BIOMES[b]);
-                let variant = hash(track.seed, index as u64 / 2, 77);
                 let biome = if t > 0.5 { second } else { first };
                 let narrow = track.half_width(index) < SINGLE_TRACK_HALF;
+                let variant = if biome.road == Road::Snow {
+                    let wear =
+                        value_noise(track.seed ^ 0x5e0, Track::distance(index) / SNOW_WEAR_RUN)
+                            + if narrow { SNOW_NARROW_WEAR } else { 0.0 };
+                    (wear * 3.0).clamp(0.0, 2.0) as u64
+                } else {
+                    hash(track.seed, index as u64 / 2, 77)
+                };
                 let softness = track.softness(index);
                 let single_track = match biome.road {
                     Road::Gravel | Road::Mud if narrow => Some(art.road_single),
-                    Road::Snow if narrow => Some(art.road_snow_single),
                     _ => None,
                 };
                 let slab = track.ford_slab(index) || track.ford_slab(index + 1);
@@ -2187,10 +2660,10 @@ impl World {
                     true,
                 );
                 let strips = sections[row].len() - 1;
+                let (road_from, road_to) = (1, strips - 1);
                 for strip in 0..strips {
-                    let middle = strips / 2;
-                    let is_road = strip == middle;
-                    let is_verge = strip + 1 == middle || strip == middle + 1;
+                    let is_road = (road_from..road_to).contains(&strip);
+                    let is_verge = strip + 1 == road_from || strip == road_to;
                     let width = (laterals[row][strip + 1] - laterals[row][strip])
                         .abs()
                         .max(0.01);
@@ -2205,7 +2678,7 @@ impl World {
                             1.0 - SOFT_SHADE * softness,
                         )
                     } else if steep {
-                        (cliff_image, true, true, GROUND_BIAS, 0.95)
+                        (cliff_image, true, true, STRIP_BIAS, 0.95)
                     } else if is_verge && grassy_verge {
                         (tiled(&art.verge_dirt), true, true, ROAD_BIAS, 0.9)
                     } else if let Some(ground) = ground_image {
@@ -2213,7 +2686,7 @@ impl World {
                             ground,
                             true,
                             true,
-                            if is_verge { ROAD_BIAS } else { GROUND_BIAS },
+                            if is_verge { ROAD_BIAS } else { STRIP_BIAS },
                             if is_verge { 0.8 } else { 1.0 },
                         )
                     } else {
@@ -2221,12 +2694,11 @@ impl World {
                             atlas.ground,
                             false,
                             false,
-                            if is_verge { ROAD_BIAS } else { GROUND_BIAS },
+                            if is_verge { ROAD_BIAS } else { STRIP_BIAS },
                             if is_verge { 0.85 } else { 1.0 },
                         )
                     };
                     let average = average_of(&image);
-                    let fog_tint = fog_tint_from(average, lighting.fog);
                     let (u0, u1, v0) = if windowed {
                         let span = ((width * 8.0) as u32).clamp(4, 255) as u8;
                         (
@@ -2240,6 +2712,24 @@ impl World {
                             image.u.wrapping_add(image.width).wrapping_sub(1),
                             image.v + if index.is_multiple_of(2) { 0 } else { 32 },
                         )
+                    };
+                    let (u0, u1) = if is_road && !windowed {
+                        let nodes = track.surface_nodes(index);
+                        let across = |node: usize| {
+                            let fraction = (nodes[node] - nodes[0]) / (nodes[4] - nodes[0]);
+                            u0 + (fraction * (u1 - u0) as f32).round() as u8
+                        };
+                        let first = strip - road_from;
+                        (across(first), across(first + 1))
+                    } else if is_road {
+                        let nodes = track.surface_nodes(index);
+                        let first = strip - road_from;
+                        let at = |node: usize| {
+                            ((nodes[node] - nodes[0]) * 8.0).round().clamp(0.0, 255.0) as u8
+                        };
+                        (at(first), at(first + 1))
+                    } else {
+                        (u0, u1)
                     };
                     let v1 = v0 + 31;
                     let corner = |r: usize, s: usize, u: u8, v: u8| {
@@ -2287,9 +2777,10 @@ impl World {
                     let surface = if textured && faded {
                         let distance = index.abs_diff(from_index) as f32 * SAMPLE;
                         let band = fog_band(fog_amount(distance));
-                        Surface::textured(band_image(&image, band).texture).tinted(fog_tint)
+                        Surface::textured(band_image(&image, band).texture).tinted(lighting.fog)
                     } else if textured {
-                        Surface::textured(image.texture).tinted(fog_tint)
+                        Surface::textured(image.texture)
+                            .tinted(fog_tint_from(average, lighting.fog))
                     } else {
                         Surface::gouraud()
                     };
@@ -2300,7 +2791,7 @@ impl World {
                     } else {
                         0
                     };
-                    let lateral_push = (strip as i32 - middle as i32).unsigned_abs() as i32 * 6;
+                    let lateral_push = if is_road { 0 } else { 6 };
                     let depth = if is_road {
                         row_depth
                     } else {
@@ -2449,7 +2940,12 @@ impl World {
                     }
                     let along =
                         (hash_float(key, 6, 0) - 0.5) * SAMPLE * if crowded { 1.0 } else { 0.0 };
-                    let scale = 0.8 + hash_float(key, 4, 0) * 0.5;
+                    let scale = if prop == Prop::Spectator {
+                        SPECTATOR_SCALE.0
+                            + hash_float(key, 4, 0) * (SPECTATOR_SCALE.1 - SPECTATOR_SCALE.0)
+                    } else {
+                        0.8 + hash_float(key, 4, 0) * 0.5
+                    };
                     let (fx, fz) = sample.forward();
                     let (x, z) = sample.offset(lateral);
                     let (x, z) = (x + fx * along, z + fz * along);
@@ -2901,6 +3397,27 @@ impl World {
         lighting: Lighting,
     ) {
         let right = (camera.yaw.cos(), -camera.yaw.sin());
+        for clod in &self.clods {
+            let color = lighting.lit_by_beam(
+                scale_rgb(clod.color, lighting.shade()),
+                clod.position[0],
+                clod.position[2],
+            );
+            renderer.set_object(
+                world_to_psx(clod.position[0], clod.position[1], clod.position[2]),
+                Mat3Fx12::IDENTITY,
+            );
+            let half = clod.size * 0.5;
+            let (dx, dz) = (units(right.0 * half) as i16, units(right.1 * half) as i16);
+            let h = units(half) as i16;
+            let points = [
+                Point::new(Vec3i16::new(-dx, -h, -dz), color, (0, 0)),
+                Point::new(Vec3i16::new(dx, -h, dz), color, (0, 0)),
+                Point::new(Vec3i16::new(-dx, h, -dz), color, (0, 0)),
+                Point::new(Vec3i16::new(dx, h, dz), color, (0, 0)),
+            ];
+            renderer.polygon(&points, Surface::flat(), -380, 0);
+        }
         let puffs = self.particles.iter().map(|particle| (particle, false));
         let gusts = self.gusts.iter().map(|particle| (particle, true));
         for (particle, gust) in puffs.chain(gusts) {
@@ -3176,30 +3693,71 @@ impl World {
     }
 }
 
-fn tunnel_profile(style: TunnelStyle) -> Vec<(f32, f32)> {
+fn shaft_cluster(seed: u64, index: usize) -> f32 {
+    let patch = value_noise(seed ^ 0x5af7, index as f32 / SHAFT_PATCH);
+    ((patch - SHAFT_PATCH_EDGE) / (1.0 - SHAFT_PATCH_EDGE)).clamp(0.0, 1.0) * 2.0
+}
+
+fn tunnel_knots(style: TunnelStyle, key: u64) -> Vec<Knot> {
+    let kerb = STRUCTURE_KERB;
+    let arch = |spring: f32, crown: f32, jitter: f32| {
+        let mut knots = vec![
+            Knot::road(-1.0, -kerb, 0.0),
+            Knot::road(-1.0, -kerb, spring),
+        ];
+        for step in 1..ARCH_SEGMENTS {
+            let angle = std::f32::consts::PI * (1.0 - step as f32 / ARCH_SEGMENTS as f32);
+            let rough = |salt: u64| (hash_float(key, step as u64, salt) - 0.5) * jitter;
+            knots.push(Knot::road(
+                angle.cos(),
+                angle.cos() * kerb + rough(0),
+                spring + (crown - spring) * angle.sin() + rough(1),
+            ));
+        }
+        knots.extend([Knot::road(1.0, kerb, spring), Knot::road(1.0, kerb, 0.0)]);
+        knots
+    };
     match style {
         TunnelStyle::Square => vec![
-            (-1.0, 0.0),
-            (-1.0, TUNNEL_HEIGHT),
-            (1.0, TUNNEL_HEIGHT),
-            (1.0, 0.0),
+            Knot::road(-1.0, -kerb, 0.0),
+            Knot::road(-1.0, -kerb, TUNNEL_HEIGHT),
+            Knot::road(1.0, kerb, TUNNEL_HEIGHT),
+            Knot::road(1.0, kerb, 0.0),
         ],
-        TunnelStyle::Arched => {
-            let mut profile = vec![(-1.0, 0.0), (-1.0, ARCH_SPRING)];
-            for step in 1..ARCH_SEGMENTS {
-                let angle = std::f32::consts::PI * (1.0 - step as f32 / ARCH_SEGMENTS as f32);
-                profile.push((
-                    angle.cos(),
-                    ARCH_SPRING + (ARCH_CROWN - ARCH_SPRING) * angle.sin(),
-                ));
-            }
-            profile.extend([(1.0, ARCH_SPRING), (1.0, 0.0)]);
-            profile
-        }
-        TunnelStyle::Gallery(open) => {
-            vec![(-open, 0.0), (-open, TUNNEL_HEIGHT), (open, TUNNEL_HEIGHT)]
-        }
+        TunnelStyle::Arched => arch(ARCH_SPRING, ARCH_CROWN, 0.0),
+        TunnelStyle::Hewn => arch(HEWN_SPRING, HEWN_CROWN, HEWN_JITTER),
+        TunnelStyle::Gallery(open) => vec![
+            Knot::road(-open, -open * kerb, 0.0),
+            Knot::road(-open, -open * kerb, TUNNEL_HEIGHT),
+            Knot::road(open, open * kerb, TUNNEL_HEIGHT),
+        ],
     }
+}
+
+fn house_door(piece: &Piece) -> f32 {
+    (hash_float(piece.key, 4, 0) - 0.5) * (piece.width - 2.0)
+}
+
+fn facade_knots(inner: &[Knot], width: f32, hewn: bool) -> Vec<Knot> {
+    inner
+        .iter()
+        .map(|knot| {
+            let side = if knot.edge < 0.0 { -1.0 } else { 1.0 };
+            if hewn {
+                let lift = if knot.up > 0.01 { HEWN_LIP_WIDTH } else { -1.0 };
+                return Knot {
+                    offset: knot.offset + side * HEWN_LIP_WIDTH * knot.edge.abs().max(0.3),
+                    up: knot.up + lift,
+                    ..*knot
+                };
+            }
+            if knot.up <= 0.01 {
+                Knot::ground(0.0, side * width, -1.0)
+            } else {
+                Knot::ground(0.0, side * width * knot.edge.abs().powf(0.5), 0.0)
+            }
+        })
+        .collect()
 }
 
 pub fn fog_tint_from(average: Rgb, fog: Rgb) -> Rgb {
@@ -3235,7 +3793,7 @@ fn backdrop_band() -> u8 {
         .min(4.0) as u8
 }
 
-fn draw_backdrop(renderer: &mut Renderer, image: &Image, shade: f32, band: u8) {
+fn draw_backdrop(renderer: &mut Renderer, image: &Image, tint: Rgb, band: u8) {
     const COPIES: usize = 8;
     const PANELS: usize = 8;
     const RADIUS: f32 = 28000.0;
@@ -3266,7 +3824,7 @@ fn draw_backdrop(renderer: &mut Renderer, image: &Image, shade: f32, band: u8) {
             (start, end)
         };
         let (v0, v1) = (image.v, image.v + image.height - 1);
-        let color = scale_rgb([128, 128, 128], shade);
+        let color = tint;
         let points = [
             Point::new(Vec3i16::new(bx, top, bz), color, (ub, v0)),
             Point::new(Vec3i16::new(ax, top, az), color, (ua, v0)),
