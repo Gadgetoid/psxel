@@ -14,6 +14,9 @@ const PAGE: (u8, u8) = (5, 1);
 const CENTER: f32 = SIZE as f32 / 2.0;
 const RIM_OUTER: f32 = 39.5;
 const RIM_INNER: f32 = 36.5;
+const DIGIT_RADIUS: f32 = 20.5;
+const DIGIT_HEIGHT: f32 = 7.5;
+const SHEAR: f32 = 0.22;
 
 pub fn angle_for(rpm: f32) -> f32 {
     START - rpm / MAX_RPM * SWEEP
@@ -34,8 +37,8 @@ fn digit_ink(character: char, x: f32, y: f32, center: (f32, f32), height: f32) -
     };
     let scale = height / 7.0;
     let gy = (y - (center.1 - height / 2.0)) / scale;
-    let shear = (7.0 - gy) * 0.22;
-    let gx = (x - (center.0 - 2.5 * scale)) / scale - shear;
+    let shear = (7.0 - gy) * SHEAR;
+    let gx = (x - (center.0 - (2.5 + 3.5 * SHEAR) * scale)) / scale - shear;
     if !(0.0..5.0).contains(&gx) || !(0.0..7.0).contains(&gy) {
         return false;
     }
@@ -86,9 +89,12 @@ fn sample(x: f32, y: f32, lit: bool) -> (Layer, Rgb) {
     }
     for value in 0..=8 {
         let theta = angle_for(value as f32);
-        let center = (CENTER + theta.cos() * 17.0, CENTER - theta.sin() * 17.0);
+        let center = (
+            CENTER + theta.cos() * DIGIT_RADIUS,
+            CENTER - theta.sin() * DIGIT_RADIUS,
+        );
         let character = char::from_digit(value, 10).unwrap();
-        if digit_ink(character, x, y, center, 8.5) {
+        if digit_ink(character, x, y, center, DIGIT_HEIGHT) {
             let color = if value as f32 >= REDLINE {
                 [235.0, 50.0, 40.0]
             } else {

@@ -53,3 +53,31 @@ pub fn load_livery() -> Option<usize> {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_livery(_index: usize) {}
+
+const SPRINT_KEY: &str = "psx-rally-sprint";
+
+#[cfg(target_arch = "wasm32")]
+pub fn load_sprint(stage: &str) -> Option<Vec<f32>> {
+    let value = storage()?
+        .get_item(&format!("{SPRINT_KEY}-{stage}"))
+        .ok()
+        .flatten()?;
+    value.split(',').map(|time| time.parse().ok()).collect()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn save_sprint(stage: &str, times: &[f32]) {
+    if let Some(storage) = storage() {
+        let value: Vec<String> = times.iter().map(f32::to_string).collect();
+        let _ = storage.set_item(&format!("{SPRINT_KEY}-{stage}"), &value.join(","));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_sprint(_stage: &str) -> Option<Vec<f32>> {
+    let _ = SPRINT_KEY;
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_sprint(_stage: &str, _times: &[f32]) {}

@@ -1,0 +1,250 @@
+tempo 136
+swing 0.12
+steps 32
+note bass f0 36 0 0.16
+note bass f0 40 1 0.16
+note bass f0 41 2 0.16
+note bass f0 43 3 0.16
+note bass f0 47 4 0.16
+note bass f0 52 5 0.16
+note bass f0 53 6 0.16
+note bass f0 55 7 0.16
+note bass f1 36 8 0.16
+note bass f1 40 9 0.16
+note bass f1 41 10 0.16
+note bass f1 43 11 0.16
+note bass f1 47 12 0.16
+note bass f1 52 13 0.16
+note bass f1 53 14 0.16
+note bass f1 55 15 0.16
+note bass f2 36 16 0.16
+note bass f2 40 17 0.16
+note bass f2 41 18 0.16
+note bass f2 43 19 0.16
+note bass f2 47 20 0.16
+note bass f2 52 21 0.16
+note bass f2 53 22 0.16
+note bass f2 55 23 0.16
+note bass f3 36 24 0.16
+note bass f3 40 25 0.16
+note bass f3 41 26 0.16
+note bass f3 43 27 0.16
+note bass f3 47 28 0.16
+note bass f3 52 29 0.16
+note bass f3 53 30 0.16
+note bass f3 55 31 0.16
+note bass f4 36 32 0.16
+note bass f4 40 33 0.16
+note bass f4 41 34 0.16
+note bass f4 43 35 0.16
+note bass f4 47 36 0.16
+note bass f4 52 37 0.16
+note bass f4 53 38 0.16
+note bass f4 55 39 0.16
+note bass f5 36 40 0.16
+note bass f5 40 41 0.16
+note bass f5 41 42 0.16
+note bass f5 43 43 0.16
+note bass f5 47 44 0.16
+note bass f5 52 45 0.16
+note bass f5 53 46 0.16
+note bass f5 55 47 0.16
+note bass f6 36 48 0.16
+note bass f6 40 49 0.16
+note bass f6 41 50 0.16
+note bass f6 43 51 0.16
+note bass f6 47 52 0.16
+note bass f6 52 53 0.16
+note bass f6 53 54 0.16
+note bass f6 55 55 0.16
+note bass f7 36 56 0.16
+note bass f7 40 57 0.16
+note bass f7 41 58 0.16
+note bass f7 43 59 0.16
+note bass f7 47 60 0.16
+note bass f7 52 61 0.16
+note bass f7 53 62 0.16
+note bass f7 55 63 0.16
+note deep e0g0 36 64 0.16
+note deep e0g0 40 65 0.16
+note deep e0g0 41 66 0.16
+note deep e0g0 43 67 0.16
+note deep e0g0 47 68 0.16
+note deep e0g0 52 69 0.16
+note deep e0g0 53 70 0.16
+note deep e0g0 55 71 0.16
+note deep e0g1 36 72 0.12
+note deep e0g1 40 73 0.12
+note deep e0g1 41 74 0.12
+note deep e0g1 43 75 0.12
+note deep e0g1 47 76 0.12
+note deep e0g1 52 77 0.12
+note deep e0g1 53 78 0.12
+note deep e0g1 55 79 0.12
+note deep e0g2 36 80 0.09
+note deep e0g2 40 81 0.09
+note deep e0g2 41 82 0.09
+note deep e0g2 43 83 0.09
+note deep e0g2 47 84 0.09
+note deep e0g2 52 85 0.09
+note deep e0g2 53 86 0.09
+note deep e0g2 55 87 0.09
+note deep e1g0 36 88 0.16
+note deep e1g0 40 89 0.16
+note deep e1g0 41 90 0.16
+note deep e1g0 43 91 0.16
+note deep e1g0 47 92 0.16
+note deep e1g0 52 93 0.16
+note deep e1g0 53 94 0.16
+note deep e1g0 55 95 0.16
+note deep e1g1 36 96 0.12
+note deep e1g1 40 97 0.12
+note deep e1g1 41 98 0.12
+note deep e1g1 43 99 0.12
+note deep e1g1 47 100 0.12
+note deep e1g1 52 101 0.12
+note deep e1g1 53 102 0.12
+note deep e1g1 55 103 0.12
+note deep e1g2 36 104 0.09
+note deep e1g2 40 105 0.09
+note deep e1g2 41 106 0.09
+note deep e1g2 43 107 0.09
+note deep e1g2 47 108 0.09
+note deep e1g2 52 109 0.09
+note deep e1g2 53 110 0.09
+note deep e1g2 55 111 0.09
+note deep e2g0 36 112 0.16
+note deep e2g0 40 113 0.16
+note deep e2g0 41 114 0.16
+note deep e2g0 43 115 0.16
+note deep e2g0 47 116 0.16
+note deep e2g0 52 117 0.16
+note deep e2g0 53 118 0.16
+note deep e2g0 55 119 0.16
+note deep e2g1 36 120 0.12
+note deep e2g1 40 121 0.12
+note deep e2g1 41 122 0.12
+note deep e2g1 43 123 0.12
+note deep e2g1 47 124 0.12
+note deep e2g1 52 125 0.12
+note deep e2g1 53 126 0.12
+note deep e2g1 55 127 0.12
+note deep e2g2 36 128 0.09
+note deep e2g2 40 129 0.09
+note deep e2g2 41 130 0.09
+note deep e2g2 43 131 0.09
+note deep e2g2 47 132 0.09
+note deep e2g2 52 133 0.09
+note deep e2g2 53 134 0.09
+note deep e2g2 55 135 0.09
+note lead dark 52 136 0.25
+note lead dark 59 137 0.25
+note lead dark 60 138 0.25
+note lead dark 64 139 0.25
+note lead dark 71 140 0.25
+note lead dark 72 141 0.25
+note lead dark 76 142 0.25
+note lead mid 52 143 0.25
+note lead mid 59 144 0.25
+note lead mid 60 145 0.25
+note lead mid 64 146 0.25
+note lead mid 71 147 0.25
+note lead mid 72 148 0.25
+note lead mid 76 149 0.25
+note lead bright 52 150 0.25
+note lead bright 59 151 0.25
+note lead bright 60 152 0.25
+note lead bright 64 153 0.25
+note lead bright 71 154 0.25
+note lead bright 72 155 0.25
+note lead bright 76 156 0.25
+note soft lead 52 157 0.7
+note soft lead 59 158 0.7
+note soft lead 60 159 0.7
+note soft lead 64 160 0.7
+note soft lead 67 161 0.7
+note soft lead 71 162 0.7
+note soft lead 72 163 0.7
+note soft lead 76 164 0.7
+note soft lead 79 165 0.7
+note hold dark 40 166 0.75
+note hold dark 41 167 0.75
+note hold dark 43 168 0.75
+note hold dark 52 169 0.75
+note squelch 0 71 170 0.4
+note squelch 0 74 171 0.4
+note squelch 0 76 172 0.4
+note squelch 0 77 173 0.4
+note squelch 0 81 174 0.4
+note squelch 0 83 175 0.4
+note squelch 0 84 176 0.4
+note squelch 0 86 177 0.4
+note squelch 0 88 178 0.4
+note squelch 1 59 179 0.4
+note squelch 1 62 180 0.4
+note squelch 1 64 181 0.4
+note squelch 1 65 182 0.4
+note squelch 1 69 183 0.4
+note squelch 1 71 184 0.4
+note squelch 1 72 185 0.4
+note squelch 1 74 186 0.4
+note squelch 1 76 187 0.4
+note squelch 2 47 188 0.4
+note squelch 2 50 189 0.4
+note squelch 2 52 190 0.4
+note squelch 2 53 191 0.4
+note squelch 2 57 192 0.4
+note squelch 2 59 193 0.4
+note squelch 2 60 194 0.4
+note squelch 2 62 195 0.4
+note squelch 2 64 196 0.4
+note squelch end 52 197 1.4
+cascade C,E 24 12 0 -12
+cascade_end 52
+soft S
+feature D 12 8
+pattern A
+drum kick 20002000200020002000200020002000
+drum snare 00002000000010000000200000002000
+drum clap 00003000000020000000200000002000
+drum rim 12230302010000000000000000000000
+drum closed_hat 23022222320223222210221322022220
+drum open_hat 00200000002000000002000000300000
+drum crash 20000000000000000000000000000000
+bass 0:40 1:52 2:40 3:40 4:52 5:40 6:52 7:40 8:52 9:40 10:52 11:40 12:40 13:52 14:41 15:53 16:40 17:52 18:40 19:40 20:52 21:36 22:47 23:36 24:43 25:36 26:41 27:47 28:41 29:55 30:47 31:53
+lead 0:59 1:71 2:59 3:59 4:71 5:59 6:71 7:59 8:71 9:59 10:71 11:59 12:59 13:71 14:60 15:72 16:59 17:71 18:59 19:59 20:71 21:59 22:71 23:59 24:71 25:59 26:71 27:59 28:59 29:71 30:60 31:72
+pattern B
+drum kick 21002000202022222222222222222222
+drum snare 00002000000010002020202020222222
+drum clap 00003000000020000000200000002000
+drum closed_hat 23022222320223222210221322022220
+drum open_hat 00200000002000000002000000300000
+drum crash 20000000000000000000000000000000
+bass 0:40 1:52 2:40 3:40 4:52 5:40 6:52 7:40 8:52 9:40 10:52 11:40 12:40 13:52 14:41 15:53 16:40 17:52 18:40 19:40 20:52 21:40 22:52 23:40 24:52 25:40 26:52 27:40 28:40 29:52 30:41 31:53
+lead 0:59 1:71 2:59 3:59 4:71 5:59 6:71 7:59 8:71 9:59 10:71 11:59 12:59 13:71 14:60 15:72 16:59 17:71 18:59 19:59 20:71 21:59 22:71 23:59 24:71 25:59 26:71 27:59 28:59 29:71 30:60 31:72
+pattern C
+drum kick 20002000200020002000200020002000
+drum closed_hat 23022222320223222210221322022220
+drum open_hat 00200000002000000002000000300000
+bass 0:40 1:52 2:40 3:40 4:52 5:40 6:52 7:40 8:52 9:40 10:52 11:40 12:40 13:52 14:41 15:53 16:40 17:52 18:40 19:40 20:52 21:36 22:47 23:36 24:43 25:36 26:41 27:47 28:41 29:55 30:47 31:53
+lead 0:76 1:76 2:76 4:76 5:76 7:76 9:76 11:74 13:74 15:72 16:71 17:71 18:71 20:71 21:71 23:71 25:71 27:69 29:69 31:65
+pattern D
+drum kick 20002000200020002000200020002000
+drum closed_hat 23022222320223222210221322022220
+drum open_hat 00000000002000000002000000300000
+bass 0:40 2:40 3:40 5:40 7:40 9:40 11:40 12:40 14:41 15:52 16:40 18:40 19:40 21:40 23:40 25:40 27:40 28:40 30:41
+lead 0:52 0:64 1:52 1:64 2:52 2:64 4:52 4:64 6:52 6:64 7:52 7:64 9:52 9:64 16:64 16:76 17:64 17:76 18:64 18:76 20:64 20:76 22:64 22:76 23:64 23:76 25:64 25:76
+pattern E
+drum kick 20002000200020002000200020002000
+drum closed_hat 23022222320223222210221322022220
+drum open_hat 00200000002000000002000000300000
+bass 0:40 1:52 2:40 3:40 4:52 5:40 6:52 7:40 8:52 9:40 10:52 11:40 12:40 13:52 14:41 15:53 16:40 17:52 18:40 19:40 20:52 21:36 22:47 23:36 24:43 25:36 26:41 27:47 28:41 29:55 30:47 31:53
+lead 0:69 0:76 1:71 1:76 2:64 2:76 4:71 4:76 5:71 5:76 7:69 7:76 9:65 9:76 11:64 11:74 13:64 13:74 15:62 15:72 16:59 16:71 17:59 17:71 18:62 18:71 20:64 20:71 21:64 21:71 23:64 23:71 25:64 25:71 27:62 27:69 29:62 29:69 31:59 31:65
+pattern S
+drum kick 20001000200010002000100020001000
+drum snare 00000000000000000000002000000000
+drum rim 00000000000000003002010000000000
+drum closed_hat 23222222022223220212221302222020
+drum open_hat 00000000200000000000000020000300
+bass 0:40 1:52 2:40 3:40 4:52 5:40 6:52 7:40 8:52 9:40 10:52 11:40 12:40 13:52 14:41 15:53 16:40 17:52 18:40 19:40 20:52 21:36 22:47 23:36 24:43 25:36 26:41 27:47 28:41 29:55 30:47 31:53
+lead 0:67 0:76 2:67 2:76 4:67 4:76 5:67 5:76 7:67 7:76 9:67 9:76 17:71 17:79 18:71 18:79 20:71 20:79 23:71 23:79 26:71 26:79

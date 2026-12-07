@@ -1,8 +1,10 @@
 use psxel_engine::{Audio, SoundId};
 
+use crate::beats::{self, Beats};
 use crate::biome::Weather;
 use crate::car::Ground;
 use crate::codriver::{self, Word};
+use crate::daytime;
 use crate::music::{Cue, Music};
 
 macro_rules! asset {
@@ -18,6 +20,8 @@ const OVERRUN_LEVEL: f32 = 0.55;
 const OVERRUN_FROM: f32 = 1500.0;
 const ENGINE_LEVEL: f32 = 0.7;
 const VOICE_LEVEL: f32 = 0.9;
+const VOICE_TIER_LEVEL: [f32; 3] = [1.2, 1.2, 1.45];
+const VOICE_DRIVE: [f32; 3] = [0.0, 0.0, 2.5];
 const VOICE_OVERLAP: f64 = 0.04;
 const VOICE_GAP: f64 = 0.4;
 const VOICE_LAG: f64 = 1.2;
@@ -55,6 +59,11 @@ const NIGHT_VOLUME: f32 = 0.3;
 const RAIN_VOLUME: f32 = 0.32;
 const MUSIC_VOLUME: f32 = 0.7;
 const MUSIC_SPEED_LIFT: f32 = 0.25;
+const BEATS_SPEED_FROM: f32 = 5.0;
+const BEATS_SPEED_RANGE: f32 = 30.0;
+const BEATS_SPEED_SHARE: f32 = 0.65;
+const BEATS_MOVING: f32 = 1.0;
+const BEATS_VOLUME: f32 = 0.4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Surface {
@@ -111,6 +120,9 @@ pub struct Mix {
     pub birds: f32,
     pub stream: (f32, f32),
     pub listener: Listener,
+    pub racing: bool,
+    pub countdown: Option<f32>,
+    pub fill: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -134,6 +146,26 @@ impl Default for Listener {
 
 struct Voice {
     clips: Vec<[(SoundId, f64); codriver::TIERS]>,
+}
+
+fn load_voice(audio: &mut Audio, bytes: &[u8], drive: f32) -> SoundId {
+    if drive <= 0.0 {
+        return audio.load_wav(bytes);
+    }
+    let Some(sound) = psxel_engine::audio::decode_wav(bytes) else {
+        return audio.load_wav(bytes);
+    };
+    let peak = sound
+        .samples
+        .iter()
+        .fold(0.0f32, |peak, sample| peak.max(sample.abs()))
+        .max(1e-4);
+    let samples = sound
+        .samples
+        .iter()
+        .map(|sample| (sample / peak * drive).tanh() / drive.tanh() * peak)
+        .collect();
+    audio.load_samples(sound.rate, samples)
 }
 
 fn clip_length(bytes: &[u8]) -> f64 {
@@ -204,9 +236,10 @@ impl AudioMode {
 pub struct SoundSystem {
     bank: Option<Bank>,
     player: Option<Music>,
+    beats: Option<Beats>,
     pending: Vec<(Effect, f32, f32)>,
     voice: Option<Voice>,
-    phrases: Vec<(Vec<Word>, usize)>,
+    phrases: Vec<(Vec<Word>, usize, bool)>,
     voice_free: f64,
     scheduled: Vec<(u32, Effect, f32, f32)>,
     pub mode: AudioMode,
@@ -221,6 +254,7 @@ impl Default for SoundSystem {
         Self {
             bank: None,
             player: None,
+            beats: None,
             pending: Vec::new(),
             voice: None,
             phrases: Vec::new(),
@@ -237,32 +271,44 @@ impl Default for SoundSystem {
 
 impl SoundSystem {
     pub fn say(&mut self, words: Vec<Word>, tier: usize) {
-        self.phrases.push((words, tier.min(codriver::TIERS - 1)));
+        self.phrases
+            .push((words, tier.min(codriver::TIERS - 1), false));
+    }
+
+    pub fn say_always(&mut self, words: Vec<Word>, tier: usize) {
+        self.phrases
+            .push((words, tier.min(codriver::TIERS - 1), true));
     }
 
     fn speak(&mut self, audio: &mut Audio, calls: bool, effects: f32) {
         if self.voice.is_none() {
-            let mut load = |bytes: &[u8]| (audio.load_wav(bytes), clip_length(bytes));
             let clips = codriver::CLIPS
                 .iter()
-                .map(|tiers| tiers.map(&mut load))
+                .map(|tiers| {
+                    let mut tier = 0;
+                    tiers.map(|bytes| {
+                        let drive = VOICE_DRIVE[tier];
+                        tier += 1;
+                        (load_voice(audio, bytes, drive), clip_length(bytes))
+                    })
+                })
                 .collect();
             self.voice = Some(Voice { clips });
         }
         let voice = self.voice.as_ref().unwrap();
         let now = audio.now();
-        for (words, tier) in self.phrases.drain(..) {
+        for (words, tier, always) in self.phrases.drain(..) {
             if !calls || effects == 0.0 {
                 continue;
             }
             let start = self.voice_free.max(now);
-            if start - now > VOICE_LAG {
+            if start - now > VOICE_LAG && !always {
                 continue;
             }
             let mut at = start;
             for word in words {
                 let (sound, length) = voice.clips[word as usize][tier];
-                audio.play_at(sound, at, VOICE_LEVEL, 0.0);
+                audio.play_at(sound, at, VOICE_LEVEL * VOICE_TIER_LEVEL[tier], 0.0);
                 at += (length - VOICE_OVERLAP).max(0.05);
             }
             self.voice_free = at + VOICE_OVERLAP + VOICE_GAP;
@@ -537,13 +583,30 @@ impl SoundSystem {
         );
         audio.set_reverb(mix.reverb);
         let player = self.player.get_or_insert_with(|| Music::load(audio));
-        if self.mode.music() {
+        let beats = self.beats.get_or_insert_with(|| Beats::load(audio));
+        if self.mode.music() && mix.racing {
+            let pace = ((mix.speed - BEATS_SPEED_FROM) / BEATS_SPEED_RANGE).clamp(0.0, 1.0);
+            let night = 1.0 - daytime::phase(mix.clock).daylight;
+            let cue = beats::Cue {
+                intensity: pace * BEATS_SPEED_SHARE + mix.rhythm * (1.0 - BEATS_SPEED_SHARE),
+                darkness: night.max(mix.precipitation * 0.7).max(mix.storm),
+                softness: night.max(f32::from(u8::from(mix.weather == Some(Weather::Snow)))),
+                fill: mix.fill,
+                moving: mix.speed > BEATS_MOVING,
+                countdown: mix.countdown,
+                volume: BEATS_VOLUME,
+            };
+            beats.update(audio, &cue);
+        } else if self.mode.music() {
+            beats.reset();
             let cue = Cue {
                 blend: player.score.blend(mix.biomes, mix.clock),
                 rhythm: mix.rhythm,
                 volume: MUSIC_VOLUME * (1.0 + MUSIC_SPEED_LIFT * mix.rhythm),
             };
             player.update(audio, &cue);
+        } else {
+            beats.reset();
         }
 
         for scheduled in &mut self.scheduled {
@@ -583,6 +646,36 @@ impl SoundSystem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn urgent_calls_are_louder_and_driven() {
+        let loudness = |tier: usize| {
+            let mut audio = Audio::offline(22050);
+            let mut sound = SoundSystem::default();
+            sound.say(vec![Word::Hairpin, Word::Left], tier);
+            sound.speak(&mut audio, true, 1.0);
+            let samples = audio.render(2.0);
+            (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
+        };
+        let brisk = loudness(1);
+        let urgent = loudness(2);
+        assert!(urgent > brisk * 1.6, "{urgent} {brisk}");
+    }
+
+    #[test]
+    fn priority_calls_wait_instead_of_dropping() {
+        let mut audio = Audio::offline(22050);
+        let mut sound = SoundSystem::default();
+        sound.speak(&mut audio, true, 1.0);
+        sound.voice_free = audio.now() + VOICE_LAG * 4.0;
+        let busy = sound.voice_free;
+        sound.say(vec![Word::Left], 0);
+        sound.speak(&mut audio, true, 1.0);
+        assert_eq!(sound.voice_free, busy);
+        sound.say_always(vec![Word::Into, Word::Finish], 0);
+        sound.speak(&mut audio, true, 1.0);
+        assert!(sound.voice_free > busy);
+    }
 
     #[test]
     fn audio_mode_cycles_through_all_four() {

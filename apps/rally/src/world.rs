@@ -26,6 +26,7 @@ use crate::water::{Corner, Waters, WATER_LIFT};
 
 pub const VIEW_SAMPLES: usize = 68;
 const BEHIND_SAMPLES: usize = 3;
+const VIEW_MARGIN: f32 = 12.0;
 const TEXTURED_SAMPLES: usize = 24;
 const CHUNK: usize = 8;
 const SIGN_WIDTH: f32 = 1.3;
@@ -229,6 +230,24 @@ pub struct Particle {
     pub color: Rgb,
 }
 
+const GATE_AHEAD: usize = 2;
+const ENCLOSURE: usize = 15;
+const FENCE_SETBACK: f32 = 1.2;
+const FENCE_TOP: f32 = 1.0;
+const FENCE_BOTTOM: f32 = 0.75;
+const FENCE_POST_WIDTH: f32 = 0.08;
+const FENCE_RED: Rgb = [200, 40, 40];
+const FENCE_WHITE: Rgb = [225, 225, 225];
+const FENCE_POST: Rgb = [70, 70, 75];
+const FENCE_POSTS: usize = 4;
+const FENCE_RADIUS: f32 = 0.3;
+const FENCE_REACH: usize = 4;
+const CROWD_ROWS: usize = 3;
+const CROWD_GAP: f32 = 0.9;
+const CROWD_SPACING: f32 = 1.1;
+const CROWD_JITTER: f32 = 0.6;
+const CROWD_SALT: u64 = 0xc40d;
+
 pub struct World {
     pub particles: Vec<Particle>,
     clods: Vec<Particle>,
@@ -239,6 +258,7 @@ pub struct World {
     time: f32,
     ripple: (f32, f32),
     rng: Rng,
+    pub sprint: Option<(usize, usize)>,
 }
 
 #[derive(Clone, Copy)]
@@ -351,6 +371,7 @@ impl World {
             time: 0.0,
             ripple: (0.0, 0.0),
             rng,
+            sprint: None,
         }
     }
 
@@ -3046,12 +3067,32 @@ impl World {
                     );
                 }
             }
+            if let Some((start, finish)) = self.sprint {
+                let gate_at = [start + GATE_AHEAD, finish];
+                for (gate, banner) in gate_at
+                    .iter()
+                    .zip([atlas.start_banner, atlas.finish_banner])
+                {
+                    if *gate == index {
+                        let sample = track.sample(index);
+                        renderer.force_otz = Some(row_depth);
+                        let band = band_at(sample.x, sample.z);
+                        self.gate(renderer, &banner, track, index, lit, band);
+                    }
+                }
+                if gate_at
+                    .iter()
+                    .any(|&gate| gate.abs_diff(index) <= ENCLOSURE)
+                {
+                    self.enclosure(renderer, atlas, art, track, index, right, lit, &band_at);
+                }
+            }
             renderer.force_otz = Some(row_depth);
-            if Track::is_checkpoint(index) || index == 8 {
+            if self.sprint.is_none() && (Track::is_checkpoint(index) || index == 8) {
                 let sample = track.sample(index);
                 self.gate(
                     renderer,
-                    atlas,
+                    &atlas.banner,
                     track,
                     index,
                     lit,
@@ -3327,7 +3368,7 @@ impl World {
     fn gate(
         &self,
         renderer: &mut Renderer,
-        atlas: &Atlas,
+        banner: &Image,
         track: &Track,
         index: usize,
         color: Rgb,
@@ -3345,7 +3386,7 @@ impl World {
                 units(rz * lateral) as i16,
             )
         };
-        let banner = atlas.banner.in_fog_band(band);
+        let banner = banner.in_fog_band(band);
         let tint = color;
         let points = [
             Point::new(at(-span, 6.4), color, (banner.u, banner.v)),
@@ -3387,6 +3428,139 @@ impl World {
                 }
             }
         }
+    }
+
+    pub fn sprint_fences(
+        &self,
+        track: &Track,
+        position: (f32, f32),
+        index: usize,
+        reach: f32,
+    ) -> Vec<(f32, f32, f32)> {
+        let Some((start, finish)) = self.sprint else {
+            return Vec::new();
+        };
+        let mut solids = Vec::new();
+        for gate in [start + GATE_AHEAD, finish] {
+            if gate.abs_diff(index) > ENCLOSURE + FENCE_REACH {
+                continue;
+            }
+            for sample_index in gate.saturating_sub(ENCLOSURE)..=gate + ENCLOSURE {
+                let (here, next) = (track.sample(sample_index), track.sample(sample_index + 1));
+                for side in [-1.0f32, 1.0] {
+                    let (x0, z0) =
+                        here.offset(side * (track.shoulder(sample_index) + FENCE_SETBACK));
+                    let (x1, z1) =
+                        next.offset(side * (track.shoulder(sample_index + 1) + FENCE_SETBACK));
+                    for step in 0..FENCE_POSTS {
+                        let t = step as f32 / FENCE_POSTS as f32;
+                        let (x, z) = (x0 + (x1 - x0) * t, z0 + (z1 - z0) * t);
+                        if (x - position.0).hypot(z - position.1) < reach {
+                            solids.push((x, z, FENCE_RADIUS));
+                        }
+                    }
+                }
+            }
+        }
+        solids
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enclosure(
+        &self,
+        renderer: &mut Renderer,
+        atlas: &Atlas,
+        art: &Art,
+        track: &Track,
+        index: usize,
+        right: (f32, f32),
+        lit: Rgb,
+        band_at: &dyn Fn(f32, f32) -> u8,
+    ) {
+        let sample = track.sample(index);
+        let next = track.sample(index + 1);
+        for side in [-1.0f32, 1.0] {
+            let setback = track.shoulder(index) + FENCE_SETBACK;
+            let lateral = side * setback;
+            let (x0, z0) = sample.offset(lateral);
+            let (x1, z1) = next.offset(side * (track.shoulder(index + 1) + FENCE_SETBACK));
+            let y0 = self.landscape.height_at(track, x0, z0);
+            let y1 = self.landscape.height_at(track, x1, z1);
+            renderer.set_object(world_to_psx(x0, y0, z0), Mat3Fx12::IDENTITY);
+            let point = |x: f32, y: f32, z: f32| {
+                Vec3i16::new(
+                    units(x - x0) as i16,
+                    -units(y - y0) as i16,
+                    units(z - z0) as i16,
+                )
+            };
+            let tape = if index.is_multiple_of(2) {
+                FENCE_RED
+            } else {
+                FENCE_WHITE
+            };
+            let tape = scale_rgb(tape, lit[0] as f32 / 128.0);
+            let points = [
+                Point::new(point(x0, y0 + FENCE_TOP, z0), tape, (0, 0)),
+                Point::new(point(x1, y1 + FENCE_TOP, z1), tape, (0, 0)),
+                Point::new(point(x0, y0 + FENCE_BOTTOM, z0), tape, (0, 0)),
+                Point::new(point(x1, y1 + FENCE_BOTTOM, z1), tape, (0, 0)),
+            ];
+            renderer.force_otz = Some(renderer.depth_of(Vec3i16::default()) as u32);
+            renderer.polygon(&points, Surface::flat(), 0, 1);
+            let post = scale_rgb(FENCE_POST, lit[0] as f32 / 128.0);
+            let (rx, rz) = sample.right();
+            let width = FENCE_POST_WIDTH * 0.5;
+            let points = [
+                Point::new(
+                    point(x0 - rx * width, y0 + FENCE_TOP + 0.1, z0 - rz * width),
+                    post,
+                    (0, 0),
+                ),
+                Point::new(
+                    point(x0 + rx * width, y0 + FENCE_TOP + 0.1, z0 + rz * width),
+                    post,
+                    (0, 0),
+                ),
+                Point::new(point(x0 - rx * width, y0, z0 - rz * width), post, (0, 0)),
+                Point::new(point(x0 + rx * width, y0, z0 + rz * width), post, (0, 0)),
+            ];
+            renderer.polygon(&points, Surface::flat(), -4, 1);
+            for slot in 0..CROWD_ROWS {
+                let key = hash(
+                    track.seed ^ CROWD_SALT,
+                    index as u64,
+                    (side as i64 + 2) as u64 * 16 + slot as u64,
+                );
+                let lateral = side
+                    * (setback
+                        + CROWD_GAP
+                        + slot as f32 * CROWD_SPACING
+                        + hash_float(key, 1, 0) * CROWD_JITTER);
+                let along = (hash_float(key, 2, 0) - 0.5) * SAMPLE;
+                let (fx, fz) = sample.forward();
+                let (x, z) = sample.offset(lateral);
+                let (x, z) = (x + fx * along, z + fz * along);
+                let y = self.landscape.height_at(track, x, z);
+                let (image, width, height, _) = self.prop_image(atlas, art, Prop::Spectator, key);
+                let image = image.in_fog_band(band_at(x, z));
+                let scale = SPECTATOR_SCALE.0
+                    + hash_float(key, 3, 0) * (SPECTATOR_SCALE.1 - SPECTATOR_SCALE.0);
+                renderer.set_object(world_to_psx(x, y, z), Mat3Fx12::IDENTITY);
+                renderer.force_otz = Some(renderer.depth_of(Vec3i16::default()) as u32);
+                self.billboard(
+                    renderer,
+                    &image,
+                    [x, y, z],
+                    width * scale,
+                    height * scale,
+                    right,
+                    lit,
+                    lit,
+                );
+            }
+        }
+        renderer.force_otz = None;
     }
 
     fn draw_particles(
@@ -3765,26 +3939,25 @@ pub fn fog_tint_from(average: Rgb, fog: Rgb) -> Rgb {
 }
 
 fn view_window(track: &Track, camera: &Camera, from_index: usize) -> (usize, usize) {
-    let sample = track.sample(from_index);
-    let facing = (camera.yaw - sample.heading).cos();
-    let behind = if facing < -0.3 {
-        VIEW_SAMPLES
-    } else if facing < 0.4 {
-        VIEW_SAMPLES / 2
-    } else {
-        BEHIND_SAMPLES
+    let forward = (camera.yaw.sin(), camera.yaw.cos());
+    let visible = |index: usize| {
+        let sample = track.sample(index);
+        let (dx, dz) = (sample.x - camera.x, sample.z - camera.z);
+        let ahead = dx * forward.0 + dz * forward.1;
+        let side = dx * forward.1 - dz * forward.0;
+        ahead > -VIEW_MARGIN && side.abs() < ahead.max(0.0) * 1.15 + VIEW_MARGIN * 1.5
     };
-    let ahead = if facing < -0.3 {
-        BEHIND_SAMPLES + 3
-    } else if facing < 0.4 {
-        VIEW_SAMPLES / 2
-    } else {
-        VIEW_SAMPLES
-    };
-    (
-        from_index.saturating_sub(behind),
-        (from_index + ahead).min(track.samples.len() - 2),
-    )
+    let last = track.samples.len() - 2;
+    let near_start = from_index.saturating_sub(BEHIND_SAMPLES);
+    let near_end = (from_index + BEHIND_SAMPLES).min(last);
+    let start = (from_index.saturating_sub(VIEW_SAMPLES)..near_start)
+        .find(|&index| visible(index))
+        .unwrap_or(near_start);
+    let end = (near_end + 1..=(from_index + VIEW_SAMPLES).min(last))
+        .rev()
+        .find(|&index| visible(index))
+        .unwrap_or(near_end);
+    (start, end)
 }
 
 fn backdrop_band() -> u8 {
@@ -3887,4 +4060,50 @@ pub fn sun_direction_at(heading_offset: f32, elevation: f32) -> [f32; 3] {
         elevation.sin(),
         heading_offset.cos() * elevation.cos(),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cutting_a_hairpin_keeps_the_exit_in_view() {
+        for seed in 1..6u64 {
+            let mut track = Track::new(seed);
+            track.ensure(3000);
+            let hairpins: Vec<_> = track
+                .notes
+                .iter()
+                .filter(|note| {
+                    matches!(note.kind, NoteKind::Turn { severity: 0, .. }) && note.start > 20
+                })
+                .copied()
+                .collect();
+            assert!(!hairpins.is_empty(), "seed {seed}");
+            for note in hairpins {
+                let (entry, exit) = (track.sample(note.start), track.sample(note.end));
+                let (x, z) = (
+                    entry.x + (exit.x - entry.x) * 0.3,
+                    entry.z + (exit.z - entry.z) * 0.3,
+                );
+                let aim = track.sample(note.end + 6);
+                let camera = Camera {
+                    x,
+                    y: entry.y + 2.0,
+                    z,
+                    yaw: (aim.x - x).atan2(aim.z - z),
+                    pitch: 0.0,
+                    roll: 0.0,
+                };
+                let from_index = track.locate(x, z, note.start.saturating_sub(3)).0;
+                let (start, end) = view_window(&track, &camera, from_index);
+                assert!(
+                    start <= note.end && end >= note.end + 20,
+                    "seed {seed} hairpin {}..{} from {from_index}: window {start}..{end}",
+                    note.start,
+                    note.end
+                );
+            }
+        }
+    }
 }

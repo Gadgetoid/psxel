@@ -130,7 +130,7 @@ pub const HUGE: Style = Style {
     cell_height: 36,
 };
 
-pub const HUGE_CHARACTERS: &str = "0123456789!GOTIMEUPSXRALY:.";
+pub const HUGE_CHARACTERS: &str = "0123456789!GOTIMEUPSXRALY:.FNH";
 
 pub fn rows(character: char) -> Option<[u8; 7]> {
     let upper = character.to_ascii_uppercase();

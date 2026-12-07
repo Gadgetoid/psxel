@@ -27,6 +27,8 @@ pub struct Atlas {
     pub font: Image,
     pub icons: Image,
     pub banner: Image,
+    pub start_banner: Image,
+    pub finish_banner: Image,
     pub large_font: Image,
     pub dial: crate::dial::Dial,
     pub stone: Image,
@@ -111,6 +113,28 @@ fn clut(slot: Slot) -> Clut {
 
 fn page() -> TexPage {
     TexPage::new(PAGE_X, 0, TextureDepth::Clut4)
+}
+
+fn banner_canvas(glyphs: &[u8], text: &str) -> Canvas {
+    let mut banner = Canvas::new(128, 16);
+    banner.rect(0, 0, 128, 16, 3);
+    banner.rect(0, 0, 128, 2, 2);
+    banner.rect(0, 14, 128, 2, 2);
+    let start = (128 - text.len() * 10) / 2;
+    for (index, character) in text.chars().enumerate() {
+        if let Some(cell) = font::cell(character) {
+            for y in 0..8 {
+                for x in 0..8 {
+                    let value = glyphs
+                        [((cell / font::COLUMNS) * 8 + y) * 128 + (cell % font::COLUMNS) * 8 + x];
+                    if value == 2 {
+                        banner.rect((start + index * 10 + x) as i32, 4 + y as i32, 1, 1, 1);
+                    }
+                }
+            }
+        }
+    }
+    banner
 }
 
 fn image(slot: Slot, u: u8, v: u8, width: u8, height: u8) -> Image {
@@ -515,28 +539,10 @@ impl Atlas {
         post.rect(6, 7, 4, 3, 14);
         post.blit(vram, 96, 64);
 
-        let mut banner = Canvas::new(128, 16);
-        banner.rect(0, 0, 128, 16, 3);
-        banner.rect(0, 0, 128, 2, 2);
-        banner.rect(0, 14, 128, 2, 2);
         let glyphs = font::bitmap(128, 48);
-        let text = "CHECKPOINT";
-        let start = (128 - text.len() * 10) / 2;
-        for (index, character) in text.chars().enumerate() {
-            if let Some(cell) = font::cell(character) {
-                for y in 0..8 {
-                    for x in 0..8 {
-                        let value = glyphs[((cell / font::COLUMNS) * 8 + y) * 128
-                            + (cell % font::COLUMNS) * 8
-                            + x];
-                        if value == 2 {
-                            banner.rect((start + index * 10 + x) as i32, 4 + y as i32, 1, 1, 1);
-                        }
-                    }
-                }
-            }
-        }
-        banner.blit(vram, 128, 64);
+        banner_canvas(&glyphs, "CHECKPOINT").blit(vram, 128, 64);
+        banner_canvas(&glyphs, "START").blit(vram, 0, 96);
+        banner_canvas(&glyphs, "FINISH").blit(vram, 0, 112);
 
         let mut stone = noise_texture(seed ^ 6, 64, 1, false);
         let mut crack_rng = Rng::new(seed ^ 7);
@@ -640,6 +646,8 @@ impl Atlas {
             font: image(Slot::Font, 0, 128, 128, 48),
             icons: image(Slot::Icons, 0, 176, 255, 64),
             banner: image(Slot::Banner, 128, 64, 128, 16),
+            start_banner: image(Slot::Banner, 0, 96, 128, 16),
+            finish_banner: image(Slot::Banner, 0, 112, 128, 16),
             large_font: type_image(0, 0),
             dial: crate::dial::build(vram),
             stone: image(Slot::Stone, 128, 80, 63, 63),

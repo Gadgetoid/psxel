@@ -55,6 +55,7 @@ words! {
     DontCut => "dont_cut",
     Ditch => "ditch",
     Go => "go",
+    Finish => "finish",
 }
 
 pub const TIERS: usize = 3;
@@ -173,15 +174,18 @@ pub fn words(track: &Track, note: &PaceNote) -> Vec<Word> {
     words
 }
 
-pub fn tier(speed: f32, note: &PaceNote) -> usize {
-    let base = if speed < BRISK_SPEED {
+pub fn speed_tier(speed: f32) -> usize {
+    if speed < BRISK_SPEED {
         0
     } else if speed < URGENT_SPEED {
         1
     } else {
         2
-    };
-    (base + usize::from(note.caution())).min(TIERS - 1)
+    }
+}
+
+pub fn tier(speed: f32, note: &PaceNote) -> usize {
+    (speed_tier(speed) + usize::from(note.caution())).min(TIERS - 1)
 }
 
 #[cfg(test)]
@@ -235,6 +239,6 @@ mod tests {
             }
         }
         assert!(kinds.len() >= 8, "{}", kinds.len());
-        assert_eq!(CLIPS.len(), Word::Go as usize + 1);
+        assert_eq!(CLIPS.len(), Word::Finish as usize + 1);
     }
 }

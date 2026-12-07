@@ -19,6 +19,9 @@ pub struct Hud<'a> {
     pub atlas: &'a Atlas,
 }
 
+const SHADOW: Rgb = [8, 8, 12];
+const OUTLINE: Rgb = [0, 0, 0];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Size {
     Small,
@@ -110,6 +113,67 @@ impl Hud<'_> {
         }
     }
 
+    pub fn rect(&mut self, x: i16, y: i16, width: u16, height: u16, color: Rgb) {
+        self.overlay.push(Primitive::Sprite {
+            x,
+            y,
+            width,
+            height,
+            u: 0,
+            v: 0,
+            color,
+            texture: None,
+            blend: None,
+        });
+    }
+
+    pub fn shade(&mut self, x: i16, y: i16, width: u16, height: u16, amount: u8) {
+        self.overlay.push(Primitive::Sprite {
+            x,
+            y,
+            width,
+            height,
+            u: 0,
+            v: 0,
+            color: [amount; 3],
+            texture: None,
+            blend: Some(BlendMode::Subtract),
+        });
+    }
+
+    pub fn pill(&mut self, x: i16, y: i16, width: i16, rows: &[Rgb]) {
+        let height = rows.len() as i16;
+        for (row, &color) in rows.iter().enumerate() {
+            let row = row as i16;
+            let inset = match row.min(height - 1 - row) {
+                0 => 2,
+                1 => 1,
+                _ => 0,
+            };
+            let span = width - inset * 2;
+            if span > 0 {
+                self.rect(x + inset, y + row, span as u16, 1, color);
+            }
+        }
+    }
+
+    pub fn outlined_pill(&mut self, x: i16, y: i16, width: i16, rows: &[Rgb]) {
+        let height = rows.len() + 2;
+        self.pill(x + 1, y + 1, width + 2, &vec![SHADOW; height]);
+        self.pill(x - 1, y - 1, width + 2, &vec![OUTLINE; height]);
+        self.pill(x, y, width, rows);
+    }
+
+    pub fn shadowed(&mut self, x: i16, y: i16, text: &str, color: Rgb) {
+        self.write(x + 1, y + 1, text, SHADOW, Size::Small);
+        self.write(x, y, text, color, Size::Small);
+    }
+
+    pub fn shadowed_centered(&mut self, y: i16, text: &str, color: Rgb) {
+        let x = (SCREEN_WIDTH as i16 - text_width(text, Size::Small)) / 2;
+        self.shadowed(x, y, text, color);
+    }
+
     pub fn text(&mut self, x: i16, y: i16, text: &str, color: Rgb) {
         self.write(x, y, text, color, Size::Small);
     }
@@ -134,14 +198,7 @@ impl Hud<'_> {
         )
     }
 
-    pub fn tachometer(
-        &mut self,
-        center: (i16, i16),
-        rpm: f32,
-        gear: &str,
-        speed_kmh: i32,
-        handbrake: bool,
-    ) {
+    pub fn tachometer(&mut self, center: (i16, i16), rpm: f32, gear: &str, speed_kmh: i32) {
         const RADIUS: f32 = 34.0;
         let half = (crate::dial::SIZE / 2) as i16;
         let face = self.atlas.dial.face;
@@ -232,9 +289,6 @@ impl Hud<'_> {
         let led_y = center.1 + 8;
         self.write(led_x, led_y, &readout, [150, 30, 20], Size::Large);
         self.text(center.0 - 10, led_y + 18, "KMH", [150, 30, 20]);
-        if handbrake {
-            self.write(center.0 - 66, center.1 + 14, "HB", RED, Size::Large);
-        }
     }
 
     pub fn icon(&mut self, x: i16, y: i16, index: usize, mirror: bool, color: Rgb, size: i16) {

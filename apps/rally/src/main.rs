@@ -1,4 +1,5 @@
 mod art;
+mod beats;
 mod biome;
 mod blend;
 mod car;
@@ -51,6 +52,7 @@ const CANYON_FALL: f32 = 4.0;
 const RATTLE_SHAKE: f32 = 0.05;
 const FLASH_COLOR: [u8; 3] = [225, 230, 255];
 const SUSTAIN_SPEED: f32 = 26.0;
+const FILL_LEAD: f32 = 3.5;
 const SUSTAIN_RISE: f32 = 4.0;
 const SUSTAIN_FALL: f32 = 2.0;
 const REVERB: f32 = 0.75;
@@ -82,13 +84,56 @@ const LOOK_LIFT: f32 = 3.0;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     RaceTheClock,
+    Sprint,
     EnjoyTheScenery,
 }
 
-const MODES: [(Mode, &str); 2] = [
+const MODES: [(Mode, &str); 3] = [
     (Mode::RaceTheClock, "RACE THE CLOCK"),
+    (Mode::Sprint, "SPRINT"),
     (Mode::EnjoyTheScenery, "ENJOY THE SCENERY"),
 ];
+const MENU_ROWS: usize = MODES.len() + 2;
+const HELP_LINES: [&str; 6] = [
+    "DRAG UP: GAS   DRAG DOWN: BRAKE",
+    "DRAG SIDEWAYS: STEER",
+    "2ND FINGER / SPACE: HANDBRAKE   R: RESET",
+    "PAD: RT GAS  LT BRAKE  B HANDBRAKE  Y RESET",
+    "UP / DOWN: CHOOSE   LEFT / RIGHT: ADJUST",
+    "M: AUDIO   V: CRT   L: LIGHTS   T: TIME",
+];
+const SPRINT_LENGTHS: [f32; 3] = [5000.0, 10000.0, 20000.0];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuRow {
+    Mode(usize),
+    Car,
+    Help,
+}
+
+fn menu_row(index: usize) -> MenuRow {
+    match index {
+        index if index < MODES.len() => MenuRow::Mode(index),
+        index if index == MODES.len() => MenuRow::Car,
+        _ => MenuRow::Help,
+    }
+}
+
+fn requested_mode() -> Option<Mode> {
+    match url_parameter("mode")?.as_str() {
+        "clock" | "race" => Some(Mode::RaceTheClock),
+        "sprint" => Some(Mode::Sprint),
+        "scenery" | "drive" => Some(Mode::EnjoyTheScenery),
+        _ => None,
+    }
+}
+const SPLITS: usize = 4;
+const FINISH_HOLD: f32 = 1.0;
+const FINISH_THROTTLE: f32 = 0.7;
+const STRANDED_SPEED: f32 = 1.0;
+const STRANDED_DISTANCE: f32 = 15.0;
+const STRANDED_TIME: f32 = 3.0;
+const SPRINT_CLOCK_SALT: u64 = 0x5917;
 const MENU_Y: i16 = 104;
 const MENU_SPACING: i16 = 22;
 const NOTICE: f32 = 1.5;
@@ -136,6 +181,59 @@ enum State {
     Countdown(f32),
     Racing,
     TimeUp(f32),
+    Finished(f32),
+}
+
+const PROGRESS: (i16, i16, i16) = (10, 227, 206);
+const PROGRESS_TRACK: [biome::Rgb; 6] = [
+    [70, 70, 80],
+    [52, 52, 60],
+    [44, 44, 52],
+    [38, 38, 46],
+    [32, 32, 38],
+    [26, 26, 32],
+];
+const PROGRESS_FILL: [biome::Rgb; 6] = [
+    [255, 244, 160],
+    [255, 222, 70],
+    [248, 200, 30],
+    [232, 176, 18],
+    [206, 146, 12],
+    [160, 108, 8],
+];
+const TICK_FASTER: biome::Rgb = [90, 230, 80];
+const TICK_SLOWER: biome::Rgb = [240, 60, 40];
+const TICK_PASSED: biome::Rgb = [110, 210, 240];
+const TICK_AHEAD: biome::Rgb = [235, 235, 235];
+const PROGRESS_CLEARANCE: i16 = 16;
+const SPLIT_LIST_Y: i16 = 76;
+const ROW: i16 = 11;
+const CARD_SHADE: u8 = 70;
+const CARD_HEADER_Y: i16 = 122;
+const CARD_ROWS_Y: i16 = 142;
+const CARD_COLUMNS: (i16, i16) = (24, 172);
+const FINISH_PROMPT_Y: i16 = 222;
+
+#[derive(Default)]
+struct Sprint {
+    start: f32,
+    finish: f32,
+    start_index: usize,
+    finish_index: usize,
+    splits: Vec<f32>,
+    best: Option<Vec<f32>>,
+    finish_called: bool,
+    resets: u32,
+    top_speed: f32,
+    time: f32,
+    previous: f32,
+    road_time: f32,
+    air_time: f32,
+    longest_air: f32,
+    current_air: f32,
+    rolls: u32,
+    overturned: bool,
+    driven: f32,
 }
 
 struct Banner {
@@ -200,6 +298,11 @@ struct Rally {
     livery_index: usize,
     render_ms: f32,
     seed: u64,
+    sprint_choice: usize,
+    sprint: Sprint,
+    help: bool,
+    spawn_index: usize,
+    stranded: f32,
 }
 
 fn url_parameter(name: &str) -> Option<String> {
@@ -220,8 +323,154 @@ fn url_parameter(name: &str) -> Option<String> {
     }
 }
 
+impl Sprint {
+    fn record(&mut self, car: &Car) {
+        self.top_speed = self.top_speed.max(car.speed());
+        self.driven += car.speed().abs() * DT;
+        if car.airborne {
+            self.air_time += DT;
+            self.current_air += DT;
+            self.longest_air = self.longest_air.max(self.current_air);
+        } else {
+            self.current_air = 0.0;
+            if car.ground == Ground::Road {
+                self.road_time += DT;
+            }
+        }
+        let overturned = car.overturned();
+        if overturned && !self.overturned {
+            self.rolls += 1;
+        }
+        self.overturned = overturned;
+    }
+
+    fn draw_progress(&self, hud: &mut Hud, distance: f32) {
+        let (left, top, width) = PROGRESS;
+        let length = (self.finish - self.start).max(1.0);
+        let fraction = ((distance - self.start) / length).clamp(0.0, 1.0);
+        hud.outlined_pill(left, top, width, &PROGRESS_TRACK);
+        let filled = (fraction * width as f32) as i16;
+        if filled >= 4 {
+            hud.pill(left, top, filled, &PROGRESS_FILL);
+        }
+        for split in 1..SPLITS {
+            let x = left + width * split as i16 / SPLITS as i16;
+            let passed = self.splits.get(split - 1);
+            let best = self.best.as_ref().and_then(|best| best.get(split).copied());
+            let color = match (passed, best) {
+                (Some(time), Some(best)) if *time <= best => TICK_FASTER,
+                (Some(_), Some(_)) => TICK_SLOWER,
+                (Some(_), None) => TICK_PASSED,
+                (None, _) => TICK_AHEAD,
+            };
+            hud.rect(x, top - 2, 2, 11, [8, 8, 12]);
+            hud.rect(x - 2, top - 4, 3, 11, [0, 0, 0]);
+            hud.rect(x - 1, top - 3, 1, 9, color);
+        }
+        let flag = left + width - 3;
+        hud.rect(flag + 1, top - 5, 5, 13, [8, 8, 12]);
+        hud.rect(flag - 1, top - 7, 5, 13, [0, 0, 0]);
+        hud.rect(flag, top - 6, 3, 11, TICK_AHEAD);
+        for split in 1..=self.splits.len() {
+            let (text, color) = self.split_line(split);
+            hud.shadowed(6, SPLIT_LIST_Y + (split as i16 - 1) * ROW, &text, color);
+        }
+    }
+
+    fn split_line(&self, split: usize) -> (String, biome::Rgb) {
+        let time = if split <= self.splits.len() {
+            self.splits[split - 1]
+        } else {
+            self.time
+        };
+        let label = if split < SPLITS {
+            format!("S{split}")
+        } else {
+            "FIN".to_string()
+        };
+        let best = self.best.as_ref().and_then(|best| {
+            if split < SPLITS {
+                best.get(split).copied()
+            } else {
+                best.first().copied()
+            }
+        });
+        match best {
+            Some(best) => (
+                format!("{label} {}  {}", race_time(time), time_delta(time - best)),
+                if time <= best { GREEN } else { RED },
+            ),
+            None => (format!("{label} {}", race_time(time)), CYAN),
+        }
+    }
+
+    fn draw_card(&self, hud: &mut Hud, seed: u64) {
+        hud.shade(0, 0, SCREEN_WIDTH as u16, SCREEN_HEIGHT as u16, CARD_SHADE);
+        hud.centered(6, "FINISH", YELLOW, Size::Huge);
+        hud.centered(44, &race_time(self.time), WHITE, Size::Huge);
+        let from = self.start_index as f32 * track::SAMPLE / 1000.0;
+        let to = self.finish_index as f32 * track::SAMPLE / 1000.0;
+        hud.shadowed_centered(
+            84,
+            &format!(
+                "STAGE {seed:05}   {from:.2} - {to:.2} KM   ({:.2} KM)",
+                to - from
+            ),
+            CYAN,
+        );
+        let best = self.best.as_ref().and_then(|best| best.first().copied());
+        let (verdict, color) = match best {
+            Some(best) if self.time < best => {
+                (format!("NEW BEST  {}", time_delta(self.time - best)), GREEN)
+            }
+            Some(best) => (format!("BEST {}", race_time(best)), RED),
+            None => ("FIRST RUN".to_string(), GREEN),
+        };
+        hud.centered(98, &verdict, color, Size::Large);
+        let (left, right) = CARD_COLUMNS;
+        hud.large(left, CARD_HEADER_Y, "SPLITS", YELLOW);
+        hud.large(right, CARD_HEADER_Y, "STATS", YELLOW);
+        for split in 1..=SPLITS {
+            let (text, color) = self.split_line(split);
+            hud.shadowed(left, CARD_ROWS_Y + (split as i16 - 1) * ROW, &text, color);
+        }
+        let average = (self.finish - self.start) / self.time.max(0.01) * 3.6;
+        let on_road = (self.road_time / self.time.max(0.01) * 100.0).min(100.0);
+        let stats = [
+            format!("AVG {average:.0} KM/H"),
+            format!("TOP {:.0} KM/H", self.top_speed * 3.6),
+            format!("ON ROAD {on_road:.0}%"),
+            format!("AIR {:.1}S  MAX {:.1}S", self.air_time, self.longest_air),
+            format!("ROLLS {}  RESETS {}", self.rolls, self.resets),
+            format!("DRIVEN {:.2} KM", self.driven / 1000.0),
+        ];
+        for (index, line) in stats.iter().enumerate() {
+            hud.shadowed(right, CARD_ROWS_Y + index as i16 * ROW, line, WHITE);
+        }
+    }
+}
+
 fn requested_seed() -> Option<u64> {
     url_parameter("seed")?.parse().ok()
+}
+
+fn requested_finish() -> Option<usize> {
+    url_parameter("to")?.parse().ok()
+}
+
+fn race_time(seconds: f32) -> String {
+    let hundredths = (seconds.max(0.0) * 100.0).round() as u32;
+    format!(
+        "{}:{:02}.{:02}",
+        hundredths / 6000,
+        hundredths / 100 % 60,
+        hundredths % 100
+    )
+}
+
+fn time_delta(seconds: f32) -> String {
+    let sign = if seconds < 0.0 { '-' } else { '+' };
+    format!("{sign}{:.2}", seconds.abs())
 }
 
 fn new_seed() -> u64 {
@@ -251,6 +500,7 @@ impl Rally {
             car.reset_to_track(&track);
         }
         let camera_heading = car.heading;
+        let spawn_index = car.index;
         let mut rally = Self {
             vram,
             atlas,
@@ -313,7 +563,20 @@ impl Rally {
             render_ms: 0.0,
             seed,
             track,
+            sprint_choice: 0,
+            sprint: Sprint::default(),
+            help: false,
+            spawn_index,
+            stranded: 0.0,
         };
+        let default = requested_mode().or(requested_finish().map(|_| Mode::Sprint));
+        if let Some(mode) = default {
+            rally.mode = mode;
+            rally.menu_selection = MODES
+                .iter()
+                .position(|(candidate, _)| *candidate == mode)
+                .unwrap_or(0);
+        }
         rally
             .atlas
             .update_biome_cluts(&mut rally.vram, &rally.track.biomes, 0.0);
@@ -326,6 +589,7 @@ impl Rally {
         let autopilot = self.autopilot;
         let mode = self.mode;
         let menu_selection = self.menu_selection;
+        let sprint_choice = self.sprint_choice;
         let sound = std::mem::take(&mut self.sound);
         let clock = self.clock;
         *self = Self::new(seed);
@@ -336,6 +600,118 @@ impl Rally {
         self.autopilot = autopilot;
         self.mode = mode;
         self.menu_selection = menu_selection;
+        self.sprint_choice = sprint_choice;
+    }
+
+    fn sprint_finish_index(&self) -> usize {
+        let start = self.spawn_index;
+        requested_finish()
+            .filter(|&finish| finish > start)
+            .unwrap_or(start + (SPRINT_LENGTHS[self.sprint_choice] / track::SAMPLE) as usize)
+    }
+
+    fn mode_label(&self, mode: Mode, label: &str) -> String {
+        match mode {
+            Mode::Sprint => {
+                let metres =
+                    Track::distance(self.sprint_finish_index()) - Track::distance(self.spawn_index);
+                format!("{label} {:.0} KM", metres / 1000.0)
+            }
+            _ => label.to_string(),
+        }
+    }
+
+    fn begin_sprint(&mut self) {
+        let start_index = self.car.index;
+        let finish_index = self.sprint_finish_index();
+        let stage = format!("{}-{start_index}-{finish_index}", self.seed);
+        let start = self.car.distance();
+        if self.mode == Mode::Sprint {
+            self.clock = rng::hash_float(self.seed ^ SPRINT_CLOCK_SALT, start_index as u64, 0);
+        }
+        self.world.sprint = (self.mode == Mode::Sprint).then_some((start_index, finish_index));
+        self.sprint = Sprint {
+            start,
+            finish: Track::distance(finish_index),
+            start_index,
+            finish_index,
+            best: storage::load_sprint(&stage),
+            previous: start,
+            ..Sprint::default()
+        };
+    }
+
+    fn sprint_progress(&mut self, distance: f32) {
+        let start = self.sprint.start;
+        let length = (self.sprint.finish - start).max(1.0);
+        while self.sprint.splits.len() < SPLITS - 1
+            && distance >= start + length * (self.sprint.splits.len() + 1) as f32 / SPLITS as f32
+        {
+            self.sprint.splits.push(self.elapsed);
+        }
+        if distance >= self.sprint.finish {
+            let moved = (distance - self.sprint.previous).max(0.001);
+            let over = (distance - self.sprint.finish) / moved;
+            self.sprint.time = self.elapsed - DT * over.clamp(0.0, 1.0);
+            let improved = self
+                .sprint
+                .best
+                .as_ref()
+                .and_then(|best| best.first())
+                .is_none_or(|&best| self.sprint.time < best);
+            if improved {
+                let mut record = vec![self.sprint.time];
+                record.extend(&self.sprint.splits);
+                let stage = format!(
+                    "{}-{}-{}",
+                    self.seed, self.sprint.start_index, self.sprint.finish_index
+                );
+                storage::save_sprint(&stage, &record);
+            }
+            self.state = State::Finished(0.0);
+        }
+        self.sprint.previous = distance;
+    }
+
+    fn menu_label(&self, row: usize) -> String {
+        match menu_row(row) {
+            MenuRow::Mode(index) => self.mode_label(MODES[index].0, MODES[index].1),
+            MenuRow::Car => format!("< {} >", self.livery.name),
+            MenuRow::Help => "HELP".to_string(),
+        }
+    }
+
+    fn adjust_menu(&mut self, row: usize, step: i32) {
+        match menu_row(row) {
+            MenuRow::Mode(index)
+                if MODES[index].0 == Mode::Sprint && requested_finish().is_none() =>
+            {
+                self.cycle_sprint(step)
+            }
+            MenuRow::Car => self.select_livery(step),
+            _ => {}
+        }
+    }
+
+    fn recover_autopilot(&mut self) {
+        let off_road = self
+            .track
+            .terrain(self.car.x, self.car.z)
+            .road
+            .is_none_or(|road| road.distance > STRANDED_DISTANCE);
+        let stranded = self.car.speed().abs() < STRANDED_SPEED || off_road;
+        self.stranded = if stranded { self.stranded + DT } else { 0.0 };
+        if self.stranded > STRANDED_TIME || self.car.upturned > UPTURNED_RESET {
+            self.car.reset_to_track(&self.track);
+            self.camera_heading = self.car.heading;
+            self.stranded = 0.0;
+        }
+    }
+
+    fn cycle_sprint(&mut self, step: i32) {
+        let count = SPRINT_LENGTHS.len() as i32;
+        self.sprint_choice = (self.sprint_choice as i32 + step).rem_euclid(count) as usize;
+        self.sound.trigger(sound::Effect::Call, 0.3, 1.3);
     }
 
     fn select_livery(&mut self, step: i32) {
@@ -512,10 +888,16 @@ impl Rally {
 
     fn race_update(&mut self) {
         let mut events = self.car.update(self.controls, &mut self.track);
-        let solids =
+        let mut solids =
             self.world
                 .landscape
                 .solid_near(&self.track, self.car.x, self.car.z, SOLID_REACH);
+        solids.extend(self.world.sprint_fences(
+            &self.track,
+            (self.car.x, self.car.z),
+            self.car.index,
+            SOLID_REACH,
+        ));
         events.impact = events.impact.max(self.car.collide_with_solids(&solids));
         let road_y = self.track.sample(self.car.index).y;
         if self.track.near_gap(self.car.index, 3)
@@ -524,9 +906,11 @@ impl Rally {
         {
             self.car.reset_to_track(&self.track);
             self.camera_heading = self.car.heading;
+            self.sprint.resets += 1;
         }
         let distance = self.car.distance();
         let speed = self.car.speed();
+        self.sprint.record(&self.car);
 
         if events.impact > 1.0 {
             self.sound
@@ -689,7 +1073,7 @@ impl Rally {
             }
         }
 
-        if self.car.index >= self.next_checkpoint {
+        if self.car.index >= self.next_checkpoint && self.mode != Mode::Sprint {
             self.next_checkpoint += CHECKPOINT_SPACING;
             let bonus =
                 CHECKPOINT_BONUS + (self.track.biomes.section(distance) as f32 * -1.5).max(-14.0);
@@ -698,6 +1082,7 @@ impl Rally {
                     self.time_left += bonus;
                     format!("+{bonus:.1} SEC")
                 }
+                Mode::Sprint => String::new(),
                 Mode::EnjoyTheScenery => format!("{:.1} KM", self.car.distance() / 1000.0),
             };
             self.banners.push(Banner {
@@ -722,7 +1107,9 @@ impl Rally {
 
         let call_distance = CALL_AHEAD + speed.max(0.0) * CALL_SECONDS;
         while let Some(note) = self.track.notes.get(self.called) {
-            if note.start <= self.car.index {
+            let past_finish =
+                self.mode == Mode::Sprint && Track::distance(note.start) >= self.sprint.finish;
+            if note.start <= self.car.index || past_finish {
                 self.called += 1;
             } else if Track::distance(note.start) - distance < call_distance {
                 self.called += 1;
@@ -733,9 +1120,23 @@ impl Rally {
                 break;
             }
         }
+        if self.mode == Mode::Sprint
+            && !self.sprint.finish_called
+            && self.sprint.finish - distance < call_distance
+        {
+            self.sprint.finish_called = true;
+            self.fresh_call = 0.6;
+            let tier = codriver::speed_tier(speed.abs());
+            self.sound
+                .say_always(vec![codriver::Word::Into, codriver::Word::Finish], tier);
+        }
         self.fresh_call = (self.fresh_call - DT).max(0.0);
 
         self.elapsed += DT;
+        if self.mode == Mode::Sprint {
+            self.sprint_progress(distance);
+            return;
+        }
         if self.mode == Mode::EnjoyTheScenery {
             return;
         }
@@ -856,6 +1257,16 @@ impl Rally {
         let target = (target * lift).min(REV_LIMIT);
         let slew = if self.blip > 0.0 { BLIP_SLEW } else { RPM_SLEW };
         self.rpm += (target - self.rpm).clamp(-slew * DT, slew * DT);
+    }
+
+    fn landmark_ahead(&self) -> bool {
+        let reach = self.car.speed().abs() * FILL_LEAD / track::SAMPLE;
+        let horizon = self.car.index + reach as usize;
+        self.track.upcoming_notes(self.car.index, 4).any(|note| {
+            matches!(note.kind, track::NoteKind::Jump | track::NoteKind::Gap)
+                && note.start > self.car.index
+                && note.start < horizon
+        })
     }
 
     fn reverb(&self, biome: &biome::Biome) -> f32 {
@@ -1014,6 +1425,7 @@ impl Rally {
             })
             .copied()
             .collect();
+        let labels: Vec<String> = (0..MENU_ROWS).map(|row| self.menu_label(row)).collect();
         let mut hud = Hud {
             overlay: &mut self.renderer.overlay,
             atlas: &self.atlas,
@@ -1038,14 +1450,18 @@ impl Rally {
                         Size::Small,
                     );
                 }
-                let livery_y = MENU_Y + MODES.len() as i16 * MENU_SPACING;
-                hud.centered(
-                    livery_y,
-                    &format!("< {} >", self.livery.name),
-                    CYAN,
-                    Size::Large,
-                );
-                for (index, (_, label)) in MODES.iter().enumerate() {
+                if self.help {
+                    hud.rect(24, 100, 272, 118, [16, 16, 24]);
+                    hud.centered(106, "HELP", YELLOW, Size::Large);
+                    for (index, line) in HELP_LINES.iter().enumerate() {
+                        hud.centered(128 + index as i16 * 11, line, WHITE, Size::Small);
+                    }
+                    if (self.frame / 30).is_multiple_of(2) {
+                        hud.centered(204, "PRESS START TO RETURN", CYAN, Size::Small);
+                    }
+                    return;
+                }
+                for (index, label) in labels.iter().enumerate() {
                     let y = MENU_Y + index as i16 * MENU_SPACING;
                     if index == self.menu_selection {
                         let blink = (self.frame / 20).is_multiple_of(2);
@@ -1055,30 +1471,12 @@ impl Rally {
                             format!("  {label}  ")
                         };
                         hud.centered(y, &text, YELLOW, Size::Large);
+                    } else if menu_row(index) == MenuRow::Car {
+                        hud.centered(y, label, CYAN, Size::Large);
                     } else {
                         hud.centered(y, label, [90, 90, 90], Size::Large);
                     }
                 }
-                hud.centered(176, "DRAG UP: GAS   DRAG DOWN: BRAKE", WHITE, Size::Small);
-                hud.centered(187, "DRAG SIDEWAYS: STEER", WHITE, Size::Small);
-                hud.centered(
-                    198,
-                    "2ND FINGER / SPACE: HANDBRAKE   R: RESET",
-                    WHITE,
-                    Size::Small,
-                );
-                hud.centered(
-                    209,
-                    "PAD: RT GAS  LT BRAKE  B HANDBRAKE  Y RESET",
-                    WHITE,
-                    Size::Small,
-                );
-                hud.centered(
-                    220,
-                    "TAP A MODE OR START   LEFT / RIGHT: CAR",
-                    WHITE,
-                    Size::Small,
-                );
                 return;
             }
             State::Countdown(remaining) => {
@@ -1108,6 +1506,13 @@ impl Rally {
                     hud.centered(150, "PRESS START", WHITE, Size::Large);
                 }
             }
+            State::Finished(_) => {
+                self.sprint.draw_card(&mut hud, self.seed);
+                if (self.frame / 30).is_multiple_of(2) {
+                    hud.shadowed_centered(FINISH_PROMPT_Y, "PRESS START", CYAN);
+                }
+                return;
+            }
             State::Racing => {}
         }
 
@@ -1122,6 +1527,15 @@ impl Rally {
                     if low_time { RED } else { WHITE },
                 );
             }
+            Mode::Sprint => {
+                let time = if matches!(self.state, State::Finished(_)) {
+                    self.sprint.time
+                } else {
+                    self.elapsed
+                };
+                hud.large(6, 3, "TIME", YELLOW);
+                hud.large(6, 19, &race_time(time), WHITE);
+            }
             Mode::EnjoyTheScenery => {
                 let seconds = self.elapsed as u32;
                 hud.large(6, 3, "DRIVE", YELLOW);
@@ -1134,15 +1548,23 @@ impl Rally {
             }
         }
         let right = SCREEN_WIDTH as i16 - 4;
-        hud.right_aligned(right, 3, "STAGE", YELLOW, Size::Large);
+        let (label, shown) = if self.mode == Mode::Sprint {
+            ("TO GO", (self.sprint.finish - distance).max(0.0))
+        } else {
+            ("STAGE", distance)
+        };
+        hud.right_aligned(right, 3, label, YELLOW, Size::Large);
         hud.text(right - 14, 27, "KM", WHITE);
         hud.right_aligned(
             right - 15,
             19,
-            &format!("{:.2}", distance / 1000.0),
+            &format!("{:.2}", shown / 1000.0),
             WHITE,
             Size::Large,
         );
+        if self.mode == Mode::Sprint {
+            self.sprint.draw_progress(&mut hud, distance);
+        }
 
         let speed = self.car.speed();
         let gear = if speed < -0.5 {
@@ -1156,7 +1578,6 @@ impl Rally {
             rpm,
             &gear,
             (speed.abs() * 3.6) as i32,
-            self.controls.handbrake,
         );
 
         if let Some(note) = upcoming.first() {
@@ -1175,6 +1596,9 @@ impl Rally {
         }
 
         let mut banner_y = SCREEN_HEIGHT as i16 - 34;
+        if self.mode == Mode::Sprint {
+            banner_y -= PROGRESS_CLEARANCE;
+        }
         for banner in self.banners.iter().take(2) {
             hud.large(6, banner_y, &banner.title, banner.color);
             hud.text(8, banner_y + 18, &banner.subtitle, WHITE);
@@ -1224,7 +1648,7 @@ impl Game for Rally {
         let conditions = self.conditions(distance);
         let racing = matches!(
             self.state,
-            State::Racing | State::Countdown(_) | State::TimeUp(_)
+            State::Racing | State::Countdown(_) | State::TimeUp(_) | State::Finished(_)
         );
         let jungle_weight = |biome: usize| f32::from(BIOMES[biome].ground == art::Ground::Jungle);
         let jungle = jungle_weight(a) * (1.0 - t) + jungle_weight(b) * t;
@@ -1262,6 +1686,12 @@ impl Game for Rally {
             birds: jungle * daytime::phase(self.clock).daylight,
             stream,
             listener: self.listener,
+            racing,
+            countdown: match self.state {
+                State::Countdown(remaining) if remaining > 0.0 => Some(remaining),
+                _ => None,
+            },
+            fill: racing && self.landmark_ahead(),
         };
         self.sound.update(audio, &mix);
     }
@@ -1311,7 +1741,8 @@ impl Game for Rally {
         if input.just_pressed(Key::KeyL) {
             self.headlight_override = Some(!self.headlights_on());
         }
-        if input.just_pressed(Key::KeyT) {
+        let clock_locked = self.mode == Mode::Sprint && self.state != State::Title;
+        if input.just_pressed(Key::KeyT) && !clock_locked {
             self.clock = (self.clock + 0.125).rem_euclid(1.0);
         }
         if input.just_pressed(Key::F4) {
@@ -1331,6 +1762,7 @@ impl Game for Rally {
                 self.controls = self.autopilot_controls();
                 self.controls.throttle = self.controls.throttle.min(0.55);
                 self.car.update(self.controls, &mut self.track);
+                self.recover_autopilot();
                 let vertical = input.gamepad.map(|pad| pad.stick(1, 0.5)).unwrap_or(0.0);
                 let up = input.just_pressed(Key::ArrowUp)
                     || input.just_pressed(Key::KeyW)
@@ -1355,41 +1787,57 @@ impl Game for Rally {
                     cycle = 1;
                 }
                 self.menu_latch = vertical != 0.0 || horizontal != 0.0;
-                if input.tapped {
-                    if let Some(drag) = input.drag {
+                let mut start = false;
+                if self.help {
+                    if confirm {
+                        self.help = false;
+                        self.sound.trigger(sound::Effect::Call, 0.3, 1.5);
+                    }
+                } else {
+                    if up || down {
+                        let step = if up { MENU_ROWS - 1 } else { 1 };
+                        self.menu_selection = (self.menu_selection + step) % MENU_ROWS;
+                        self.sound.trigger(sound::Effect::Call, 0.3, 1.5);
+                    }
+                    let tapped = input.drag.filter(|_| input.tapped).map(|drag| {
                         let (x, y) = input.to_frame(drag.start, SCREEN_WIDTH as u32);
-                        let row = (y as i16 - MENU_Y + 4).div_euclid(MENU_SPACING);
-                        if row == MODES.len() as i16 {
-                            cycle = if x < SCREEN_WIDTH / 2 { -1 } else { 1 };
+                        (x as i16, (y as i16 - MENU_Y + 4).div_euclid(MENU_SPACING))
+                    });
+                    if let Some((x, row)) = tapped {
+                        if let Some(row) = usize::try_from(row).ok().filter(|&row| row < MENU_ROWS)
+                        {
+                            self.menu_selection = row;
+                            let label = self.menu_label(row);
+                            let half = hud::text_width(&format!("> {label} <"), Size::Large) / 2;
+                            let centre = SCREEN_WIDTH as i16 / 2;
+                            let inside = (x - centre).abs() <= half;
+                            match menu_row(row) {
+                                MenuRow::Mode(_) if inside => start = true,
+                                MenuRow::Help => self.help = true,
+                                _ if !inside => {
+                                    self.adjust_menu(row, if x < centre { -1 } else { 1 })
+                                }
+                                _ => {}
+                            }
+                        }
+                    } else {
+                        if cycle != 0 {
+                            self.adjust_menu(self.menu_selection, cycle);
+                        }
+                        if confirm {
+                            match menu_row(self.menu_selection) {
+                                MenuRow::Mode(_) => start = true,
+                                MenuRow::Help => self.help = true,
+                                MenuRow::Car => {}
+                            }
                         }
                     }
                 }
-                if cycle != 0 {
-                    self.select_livery(cycle);
-                }
-                if up || down {
-                    self.menu_selection = (self.menu_selection + 1) % MODES.len();
-                    self.sound.trigger(sound::Effect::Call, 0.3, 1.5);
-                }
-                let tapped_mode = input.drag.filter(|_| input.tapped).and_then(|drag| {
-                    let (x, y) = input.to_frame(drag.start, SCREEN_WIDTH as u32);
-                    let row = (y as i16 - MENU_Y + 4).div_euclid(MENU_SPACING);
-                    let (_, label) = MODES.get(usize::try_from(row).ok()?)?;
-                    let half = hud::text_width(&format!("> {label} <"), Size::Large) / 2;
-                    ((x as i16 - SCREEN_WIDTH as i16 / 2).abs() <= half).then_some(row as usize)
-                });
-                if let Some(row) = tapped_mode {
-                    self.menu_selection = row;
-                }
-                let confirmed = if input.tapped {
-                    tapped_mode.is_some()
-                } else {
-                    confirm
-                };
-                if confirmed {
-                    self.mode = MODES[self.menu_selection].0;
+                if let (true, MenuRow::Mode(index)) = (start, menu_row(self.menu_selection)) {
+                    self.mode = MODES[index].0;
                     self.restart(self.seed);
                     self.state = State::Countdown(3.0);
+                    self.begin_sprint();
                     return;
                 }
             }
@@ -1424,6 +1872,7 @@ impl Game for Rally {
                 {
                     self.car.reset_to_track(&self.track);
                     self.camera_heading = self.car.heading;
+                    self.sprint.resets += 1;
                 }
                 self.race_update();
             }
@@ -1438,6 +1887,19 @@ impl Game for Rally {
                 self.state = State::TimeUp(elapsed);
                 if confirm && elapsed > 1.0 {
                     self.restart(new_seed());
+                    self.state = State::Title;
+                    return;
+                }
+            }
+            State::Finished(elapsed) => {
+                self.controls = self.autopilot_controls();
+                self.controls.throttle = self.controls.throttle.min(FINISH_THROTTLE);
+                self.car.update(self.controls, &mut self.track);
+                self.recover_autopilot();
+                let elapsed = elapsed + DT;
+                self.state = State::Finished(elapsed);
+                if confirm && elapsed > FINISH_HOLD {
+                    self.restart(self.seed);
                     self.state = State::Title;
                     return;
                 }
@@ -1774,6 +2236,107 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sprint_fences_stop_the_car() {
+        let mut rally = Rally::new(2527);
+        rally.track.ensure(3400);
+        let gate = 3000 + 2;
+        let sample = rally.track.sample(gate + 4);
+        rally.car.x = sample.x;
+        rally.car.z = sample.z;
+        rally.car.reset_to_track(&rally.track);
+        rally.mode = Mode::Sprint;
+        rally.begin_sprint();
+        rally.world.sprint = Some((3000, 4000));
+        let (rx, rz) = sample.right();
+        rally.car.heading = rx.atan2(rz);
+        rally.car.velocity = (rx * 15.0, rz * 15.0);
+        rally.state = State::Racing;
+        rally.controls = Controls::default();
+        let fence = rally.track.shoulder(gate + 4) + 1.2;
+        for _ in 0..90 {
+            rally.race_update();
+        }
+        let (dx, dz) = (rally.car.x - sample.x, rally.car.z - sample.z);
+        let lateral = dx * rx + dz * rz;
+        assert!(lateral < fence + 0.5, "{lateral} {fence}");
+    }
+
+    #[test]
+    fn autopilot_recovers_after_a_rough_finish() {
+        let input = Input::default();
+        for seed in [1u64, 4] {
+            let mut rally = Rally::new(seed);
+            rally.track.ensure(4600);
+            let sample = rally.track.sample(4000);
+            let (rx, rz) = sample.right();
+            rally.car.x = sample.x + rx * 8.0;
+            rally.car.z = sample.z + rz * 8.0;
+            rally.car.reset_to_track(&rally.track);
+            rally.car.x = sample.x + rx * 8.0;
+            rally.car.z = sample.z + rz * 8.0;
+            rally.car.y = rally.track.terrain(rally.car.x, rally.car.z).height;
+            rally.car.heading = sample.heading + 0.8;
+            rally.car.velocity = (
+                rally.car.heading.sin() * 30.0,
+                rally.car.heading.cos() * 30.0,
+            );
+            rally.mode = Mode::Sprint;
+            rally.state = State::Finished(0.0);
+            let start = rally.car.index;
+            for _ in 0..60 * 60 {
+                rally.update(&input);
+            }
+            assert!(rally.car.index > start + 300, "seed {seed}");
+            assert!(!rally.car.overturned(), "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn sprint_times_splits_and_finish() {
+        let input = Input::default();
+        let mut rally = Rally::new(7);
+        rally.mode = Mode::Sprint;
+        rally.begin_sprint();
+        rally.sprint.finish = rally.sprint.start + 400.0;
+        rally.state = State::Racing;
+        rally.autopilot = true;
+        for _ in 0..60 * 120 {
+            rally.update(&input);
+            if matches!(rally.state, State::Finished(_)) {
+                break;
+            }
+        }
+        assert!(matches!(rally.state, State::Finished(_)));
+        assert_eq!(rally.sprint.splits.len(), SPLITS - 1);
+        assert!(rally.sprint.splits.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(rally.sprint.time > *rally.sprint.splits.last().unwrap());
+        assert!(rally.sprint.time <= rally.elapsed && rally.sprint.time > rally.elapsed - DT);
+        assert!(rally.sprint.finish_called);
+        assert_eq!(race_time(83.456), "1:23.46");
+        assert_eq!(time_delta(-1.5), "-1.50");
+    }
+
+    #[test]
+    fn menu_rows_cover_modes_car_and_help() {
+        assert_eq!(menu_row(0), MenuRow::Mode(0));
+        assert_eq!(menu_row(MODES.len()), MenuRow::Car);
+        assert_eq!(menu_row(MODES.len() + 1), MenuRow::Help);
+        let mut rally = Rally::new(3);
+        let sprint = MODES
+            .iter()
+            .position(|(mode, _)| *mode == Mode::Sprint)
+            .unwrap();
+        assert_eq!(rally.menu_label(sprint), "SPRINT 5 KM");
+        let input = Input::default();
+        let spawn = rally.car.index;
+        for _ in 0..600 {
+            rally.update(&input);
+        }
+        assert!(rally.car.index > spawn + 20);
+        assert_eq!(rally.menu_label(sprint), "SPRINT 5 KM");
+    }
 
     #[test]
     fn walls_stop_the_car() {

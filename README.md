@@ -13,7 +13,7 @@ The GitHub Pages site builds every web target on each push to `main`:
 - `dive/`: pilot a little yellow MiniROVER-style ROV on its tether down a reef to the wreck of the S.S. Oceanic, with depth-filtered light, caustics, kelp, fish schools a cargo hold of treasure, and something glowing at the bottom of the trench. WASD or arrows to drive, Q/E or Space/Shift to dive and climb, L for lamps, V for the CRT filter, F for 20 fps, M to mute. Gamepad and touch supported.
 - `demo/`: the presenter test card.
 
-Useful URL options for the rally: `?seed=N` picks a stage, `?at=N` starts at a track index, `?stats=1` shows frame timing and location, `?crt=1` starts with the CRT filter on (V toggles it), `?webgl` forces the WebGL backend.
+Useful URL options for the rally: `?seed=N` picks a stage, `?at=N` starts at a track index, `?to=N` sets a sprint finish at a track index (4 m per index), `?mode=clock|sprint|scenery` picks the default mode, `?stats=1` shows frame timing and location, `?crt=1` starts with the CRT filter on (V toggles it), `?webgl` forces the WebGL backend.
 
 ## Building
 

@@ -5,7 +5,7 @@ use crate::biome::Rgb;
 use crate::livery::{CarAtlas, BODY_FRONT, BODY_REAR};
 use crate::render::{angle, units, world_to_psx, Point, Renderer, Surface};
 use crate::textures::Image;
-use crate::track::{Track, STRUCTURE_KERB};
+use crate::track::{RoadPoint, Track, STRUCTURE_KERB};
 
 pub const DT: f32 = 1.0 / 60.0;
 const GRAVITY: f32 = 18.0;
@@ -31,6 +31,7 @@ const HANDBRAKE_REAR_GRIP: f32 = 0.2;
 const HANDBRAKE_LIMIT: f32 = 1.8;
 const HANDBRAKE_SWING: f32 = 1.6;
 const HANDBRAKE_RESPONSE: f32 = 6.0;
+const REACQUIRE_MARGIN: f32 = 4.0;
 const DRIFT_SLIDE: f32 = 2.0;
 const DRIFT_ANGLE: f32 = 0.7;
 const POWER_DRIFT_SLIP: f32 = 0.3;
@@ -341,6 +342,20 @@ impl Car {
         TUMBLE_HALF_WIDTH * angle.sin().abs() + TUMBLE_HALF_HEIGHT * angle.cos().abs()
     }
 
+    fn locate(&self, track: &Track, surface_road: Option<RoadPoint>) -> (usize, f32, f32) {
+        let located = track.locate(self.x, self.z, self.index);
+        let Some(road) = surface_road else {
+            return located;
+        };
+        let sample = track.sample(located.0);
+        let tracked = (sample.x - self.x).hypot(sample.z - self.z);
+        if road.distance + REACQUIRE_MARGIN < tracked {
+            track.locate(self.x, self.z, road.index)
+        } else {
+            located
+        }
+    }
+
     pub fn update(&mut self, controls: Controls, track: &mut Track) -> Events {
         let mut events = Events::default();
         let controls = if self.overturned() && !self.airborne {
@@ -349,8 +364,8 @@ impl Car {
             controls
         };
         track.ensure(self.index + 120);
-        let (index, along, _) = track.locate(self.x, self.z, self.index);
         let surface_road = track.surface(self.x, self.z, self.y).1;
+        let (index, along, _) = self.locate(track, surface_road);
         let (road_index, lateral) = surface_road
             .map(|road| (road.index, road.lateral))
             .unwrap_or((index, f32::MAX));
@@ -1911,6 +1926,46 @@ impl Queued {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn index_follows_nearest_road_off_road() {
+        let mut failures = Vec::new();
+        for seed in 1..6u64 {
+            let mut track = Track::new(seed);
+            track.ensure(3000);
+            for origin in (100..2000).step_by(97) {
+                for turn in [-2.6f32, -2.0, -1.4, -0.8, 0.8, 1.4, 2.0, 2.6] {
+                    let sample = track.sample(origin);
+                    let heading = sample.heading + turn;
+                    let mut car = Car::new(&track);
+                    car.x = sample.x;
+                    car.z = sample.z;
+                    car.y = sample.y;
+                    car.index = origin;
+                    for step in 0..400 {
+                        car.x += heading.sin() * 0.5;
+                        car.z += heading.cos() * 0.5;
+                        car.y = track.terrain(car.x, car.z).height;
+                        let road = track.surface(car.x, car.z, car.y).1;
+                        car.index = car.locate(&track, road).0;
+                        let Some(road) = road else {
+                            continue;
+                        };
+                        let tracked = track.sample(car.index);
+                        let tracked = (tracked.x - car.x).hypot(tracked.z - car.z);
+                        if tracked > road.distance + 20.0 {
+                            failures.push(format!(
+                                "seed {seed} origin {origin} turn {turn} step {step}: index {} nearest {}",
+                                car.index, road.index
+                            ));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
 
     #[test]
     fn ditches_are_rare_and_escapable() {
