@@ -80,6 +80,7 @@ const LOOK_DEAD_ZONE: f32 = 0.18;
 const LOOK_SPEED: f32 = 3.0;
 const LOOK_RETURN: f32 = 2.5;
 const LOOK_LIFT: f32 = 3.0;
+const CAMERA_TREELINE: f32 = 1.5;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -1112,10 +1113,15 @@ impl Rally {
             if note.start <= self.car.index || past_finish {
                 self.called += 1;
             } else if Track::distance(note.start) - distance < call_distance {
-                self.called += 1;
+                let tier = codriver::tier(speed.abs(), note);
+                let limit = match self.mode {
+                    Mode::Sprint => self.sprint.finish_index,
+                    _ => usize::MAX,
+                };
+                let (words, used) = codriver::chained(&self.track, self.called, limit);
+                self.called += used;
                 self.fresh_call = 0.6;
-                let words = codriver::words(&self.track, note);
-                self.sound.say(words, codriver::tier(speed.abs(), note));
+                self.sound.say(words, tier);
             } else {
                 break;
             }
@@ -1182,6 +1188,16 @@ impl Rally {
         let height = if title { 2.6 } else { 2.7 } + self.camera_lift;
         let mut x = car.x - fx * back;
         let mut z = car.z - fz * back;
+        let (index, _, lateral) = self.track.locate(x, z, car.index);
+        let side = lateral.signum();
+        if let Some(wall) = self.track.treeline(index, side) {
+            let over = lateral.abs() - (wall.abs() - CAMERA_TREELINE);
+            if over > 0.0 {
+                let (rx, rz) = self.track.sample(index).right();
+                x -= rx * side * over;
+                z -= rz * side * over;
+            }
+        }
         let ground = self.track.surface(x, z, car.y + 1.0).0;
         let mut y = (car.y + height).max(ground + 1.2);
         if let Some(hit) = self.track.structure_at(x, z, 1.0) {
@@ -2438,7 +2454,10 @@ mod tests {
                 car.update(controls, &mut track);
             }
             let (_, _, lateral) = track.locate(car.x, car.z, index);
-            assert!(lateral * side < wall.abs(), "{side} {lateral} {wall}");
+            assert!(
+                lateral * side <= wall.abs() - track::TREELINE_STANDOFF,
+                "{side} {lateral} {wall}"
+            );
         }
         let start = (40..2900)
             .find(|&index| track.treeline(index, 1.0).is_some())
@@ -2546,5 +2565,39 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn chase_camera_stays_inside_tree_corridors() {
+        let mut rally = Rally::new(3);
+        rally.track.ensure(3000);
+        let index = (40..2900)
+            .find(|&index| {
+                (index - 3..=index + 3).all(|near| rally.track.treeline(near, 1.0).is_some())
+            })
+            .unwrap();
+        let sample = rally.track.sample(index);
+        let wall = rally.track.treeline(index, 1.0).unwrap();
+        rally.car.x = sample.x;
+        rally.car.z = sample.z;
+        rally.car.reset_to_track(&rally.track);
+        let (x, z) = sample.offset(wall - track::TREELINE_STANDOFF);
+        rally.car.x = x;
+        rally.car.z = z;
+        rally.car.heading = sample.heading - std::f32::consts::FRAC_PI_2;
+        rally.camera_heading = rally.car.heading;
+        rally.mode = Mode::EnjoyTheScenery;
+        rally.state = State::Racing;
+        let input = Input::default();
+        for _ in 0..30 {
+            rally.update(&input);
+            let (near, _, lateral) =
+                rally
+                    .track
+                    .locate(rally.camera.x, rally.camera.z, rally.car.index);
+            if let Some(wall) = rally.track.treeline(near, lateral.signum()) {
+                assert!(lateral.abs() < wall.abs(), "{lateral} {wall}");
+            }
+        }
     }
 }

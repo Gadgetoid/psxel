@@ -5,7 +5,7 @@ use psxel_vram::Vram;
 use crate::art::{tiled, Art, Ground, Road};
 use crate::biome::{lerp_rgb, scale_rgb, Horizon, Prop, Rgb, Weather, BIOMES};
 use crate::blend::{Choice, Kind};
-use crate::landscape::{FOREST_HAZE, GROUND_BIAS as LANDSCAPE_BIAS};
+use crate::landscape::{FOREST_HAZE, GROUND_BIAS as LANDSCAPE_BIAS, RAINFOREST_SIZE};
 use crate::render::{
     fog_amount, screen_quad, units, world_to_psx, Camera, Point, Renderer, Surface, OT_SIZE,
     PROJECTION_H, SCREEN_HEIGHT, SCREEN_WIDTH, UNITS_PER_METER,
@@ -39,6 +39,7 @@ const TRUNK_CHANCE: f32 = 0.18;
 const FRINGE_NEAR: f32 = 1.5;
 const FRINGE_SPREAD: f32 = 2.5;
 const FRINGE_CLEAR: f32 = 0.8;
+pub const FRINGE_SCALE: f32 = 0.9;
 const TRUNK_PROUD: f32 = 0.6;
 const TRUNK_ABOVE: f32 = 4.0;
 const TRUNK_RADIUS: (f32, f32) = (0.45, 0.95);
@@ -123,6 +124,8 @@ const HEWN_CROWN: f32 = 6.0;
 const HEWN_JITTER: f32 = 0.7;
 const HEWN_LIP: f32 = 0.6;
 const HEWN_LIP_WIDTH: f32 = 1.4;
+const HEWN_LIP_PROUD: f32 = 0.3;
+const HEWN_LIP_SHADE: f32 = 1.2;
 const FACADE_WING: f32 = 5.0;
 const FACADE_DEPTH: f32 = 0.9;
 const CORNICE_OVERHANG: f32 = 0.35;
@@ -715,6 +718,7 @@ impl World {
             u8::from(!open && sides == [true, true])
         };
         let roofed = |index: usize| cover(index) != 0;
+        let mut canopies: Vec<(usize, usize)> = Vec::new();
         let mut index = start;
         while index < end {
             if !roofed(index) {
@@ -731,6 +735,7 @@ impl World {
             if run.1 - run.0 < CANOPY_RUN {
                 continue;
             }
+            canopies.push(run);
             let path = road_path(track, (run.0, 0.0), (run.1, 0.0));
             let foliage = Surface::textured(tiled(&art.foliage).texture).tinted(canopy_tint);
             let (from, to) = (-1.0f32, 1.0f32);
@@ -839,7 +844,8 @@ impl World {
                         continue;
                     };
                     let t = hash_float(tree_key, 1, 0);
-                    let scale = if crown { 1.3 } else { 0.9 } + hash_float(tree_key, 2, 0) * 0.9;
+                    let scale =
+                        if crown { 1.3 } else { FRINGE_SCALE } + hash_float(tree_key, 2, 0) * 0.9;
                     let (x, z) = (a.0 + (b.0 - a.0) * t, a.2 + (b.2 - a.2) * t);
                     let (rx, rz) = track.sample(index).right();
                     let push = if crown {
@@ -921,7 +927,9 @@ impl World {
                 }
             }
             let shaft_key = hash(track.seed ^ 0x5aff, index as u64, 0);
-            if !tops.is_empty()
+            let canopied = canopies.iter().any(|run| (run.0..run.1).contains(&index));
+            if canopied
+                && !tops.is_empty()
                 && hash_float(shaft_key, 1, 0) < SHAFT_CHANCE * shaft_cluster(track.seed, index)
                 && lighting.daylight > 0.3
             {
@@ -1085,7 +1093,7 @@ impl World {
                 self.draw_gallery(renderer, kit, &path, caps, open, lining, dark);
             } else {
                 let width = PORTAL_HALF.max(track.half_width(tunnel.start) + FACADE_WING);
-                let outer = facade_knots(&inner, width, tunnel.style == TunnelStyle::Hewn);
+                let outer = facade_knots(&inner, width);
                 let (surface, facade) = match tunnel.style {
                     TunnelStyle::Hewn => (rock, rock),
                     TunnelStyle::Arched => (lining, stone),
@@ -1150,7 +1158,31 @@ impl World {
                     .caps(toward < 0.0, toward > 0.0);
                     slab.outer_faces = true;
                     face_kit.sweep(renderer, &face, &slab);
-                    if tunnel.style != TunnelStyle::Hewn {
+                    if tunnel.style == TunnelStyle::Hewn {
+                        let proud = toward * (depth + HEWN_LIP_PROUD);
+                        let front = Frame {
+                            x: mouth.x + fx * proud,
+                            z: mouth.z + fz * proud,
+                            ..*mouth
+                        };
+                        let mut rim = vec![front, outside];
+                        if toward > 0.0 {
+                            rim.reverse();
+                        }
+                        let mut lip = Sweep::new(
+                            Shape::Ring {
+                                inner: inner.clone(),
+                                outer: hewn_lip_knots(&inner),
+                            },
+                            rock,
+                            FACADE_TEXELS,
+                        )
+                        .bias(ROAD_BIAS + 48)
+                        .tint(scale_rgb([128, 128, 128], HEWN_LIP_SHADE))
+                        .caps(toward < 0.0, toward > 0.0);
+                        lip.outer_faces = true;
+                        face_kit.sweep(renderer, &rim, &lip);
+                    } else {
                         let cornice = vec![
                             Knot::ground(0.0, -width - CORNICE_OVERHANG, -CORNICE_HEIGHT),
                             Knot::ground(0.0, -width - CORNICE_OVERHANG, CORNICE_HEIGHT),
@@ -3228,7 +3260,12 @@ impl World {
             Prop::SnowFir => (pick(&art.snow_fir), 4.5, 9.0, true),
             Prop::Broadleaf => (pick(&art.broadleaf), 7.0, 14.0, true),
             Prop::Kapok => (pick(&art.kapok), 9.0, 18.0, true),
-            Prop::Rainforest => (pick(&art.rainforest), 8.0, 16.0, true),
+            Prop::Rainforest => (
+                pick(&art.rainforest),
+                RAINFOREST_SIZE.0,
+                RAINFOREST_SIZE.1,
+                true,
+            ),
             Prop::AutumnTree => (pick(&art.autumn), 7.0, 14.0, true),
             Prop::BareTree => (pick(&art.bare), 7.0, 14.0, true),
             Prop::Joshua => (pick(&art.joshua), 4.0, 8.0, true),
@@ -3912,23 +3949,30 @@ fn house_door(piece: &Piece) -> f32 {
     (hash_float(piece.key, 4, 0) - 0.5) * (piece.width - 2.0)
 }
 
-fn facade_knots(inner: &[Knot], width: f32, hewn: bool) -> Vec<Knot> {
+fn facade_knots(inner: &[Knot], width: f32) -> Vec<Knot> {
     inner
         .iter()
         .map(|knot| {
             let side = if knot.edge < 0.0 { -1.0 } else { 1.0 };
-            if hewn {
-                let lift = if knot.up > 0.01 { HEWN_LIP_WIDTH } else { -1.0 };
-                return Knot {
-                    offset: knot.offset + side * HEWN_LIP_WIDTH * knot.edge.abs().max(0.3),
-                    up: knot.up + lift,
-                    ..*knot
-                };
-            }
             if knot.up <= 0.01 {
-                Knot::ground(0.0, side * width, -1.0)
+                Knot::road(0.0, side * width, -1.0)
             } else {
                 Knot::ground(0.0, side * width * knot.edge.abs().powf(0.5), 0.0)
+            }
+        })
+        .collect()
+}
+
+fn hewn_lip_knots(inner: &[Knot]) -> Vec<Knot> {
+    inner
+        .iter()
+        .map(|knot| {
+            let side = if knot.edge < 0.0 { -1.0 } else { 1.0 };
+            let lift = if knot.up > 0.01 { HEWN_LIP_WIDTH } else { -1.0 };
+            Knot {
+                offset: knot.offset + side * HEWN_LIP_WIDTH * knot.edge.abs().max(0.3),
+                up: knot.up + lift,
+                ..*knot
             }
         })
         .collect()

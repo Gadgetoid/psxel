@@ -58,6 +58,7 @@ words! {
     Finish => "finish",
 }
 
+const CHAIN_LIMIT: usize = 3;
 pub const TIERS: usize = 3;
 const BRISK_SPEED: f32 = 20.0;
 const SQUARE_ANGLE: (f32, f32) = (1.2, 1.9);
@@ -174,6 +175,30 @@ pub fn words(track: &Track, note: &PaceNote) -> Vec<Word> {
     words
 }
 
+pub fn chained(track: &Track, first: usize, limit: usize) -> (Vec<Word>, usize) {
+    let mut words = Vec::new();
+    let mut used = 0;
+    while let Some(note) = track
+        .notes
+        .get(first + used)
+        .filter(|note| note.start < limit)
+    {
+        words.extend(self::words(track, note));
+        used += 1;
+        let next = track
+            .notes
+            .get(first + used)
+            .filter(|next| next.start < limit);
+        if !note.into || used >= CHAIN_LIMIT || next.is_none() {
+            break;
+        }
+    }
+    if words.last() == Some(&Word::Into) {
+        words.pop();
+    }
+    (words, used.max(1))
+}
+
 pub fn speed_tier(speed: f32) -> usize {
     if speed < BRISK_SPEED {
         0
@@ -191,6 +216,28 @@ pub fn tier(speed: f32, note: &PaceNote) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chained_calls_never_end_on_into() {
+        let mut linked = 0;
+        for seed in 1..6u64 {
+            let mut track = Track::new(seed);
+            track.ensure(3000);
+            for first in 0..track.notes.len() {
+                let (words, used) = chained(&track, first, usize::MAX);
+                assert_ne!(words.last(), Some(&Word::Into), "seed {seed} note {first}");
+                assert!(used >= 1);
+                if used > 1 {
+                    linked += 1;
+                    assert!(words.contains(&Word::Into));
+                }
+            }
+            let limit = track.notes[track.notes.len() / 2].start;
+            let (_, used) = chained(&track, 0, limit);
+            assert!(track.notes[..used].iter().all(|note| note.start < limit));
+        }
+        assert!(linked > 0);
+    }
     use crate::track::Track;
 
     #[test]

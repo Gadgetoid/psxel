@@ -41,6 +41,7 @@ pub const FOREST_HAZE: f32 = 0.55;
 const FOREST_TOP_SHADE: f32 = 0.55;
 const FOREST_TEXELS: f32 = 6.0;
 const JUNGLE_DENSITY: f32 = 2.2;
+pub const RAINFOREST_SIZE: (f32, f32) = (8.0, 16.0);
 
 #[derive(Clone, Copy)]
 struct Vertex {
@@ -871,7 +872,7 @@ pub fn prop_sprite(art: &Art, atlas: &Atlas, prop: Prop, key: u64) -> Option<(Im
         Prop::SnowFir => (pick(&art.snow_fir), 4.5, 9.0),
         Prop::Broadleaf => (pick(&art.broadleaf), 7.0, 14.0),
         Prop::Kapok => (pick(&art.kapok), 9.0, 18.0),
-        Prop::Rainforest => (pick(&art.rainforest), 8.0, 16.0),
+        Prop::Rainforest => (pick(&art.rainforest), RAINFOREST_SIZE.0, RAINFOREST_SIZE.1),
         Prop::AutumnTree => (pick(&art.autumn), 7.0, 14.0),
         Prop::BareTree => (pick(&art.bare), 7.0, 14.0),
         Prop::Joshua => (pick(&art.joshua), 4.0, 8.0),

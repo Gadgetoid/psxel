@@ -5,7 +5,7 @@ use crate::biome::Rgb;
 use crate::livery::{CarAtlas, BODY_FRONT, BODY_REAR};
 use crate::render::{angle, units, world_to_psx, Point, Renderer, Surface};
 use crate::textures::Image;
-use crate::track::{RoadPoint, Track, STRUCTURE_KERB};
+use crate::track::{RoadPoint, Track, STRUCTURE_KERB, TREELINE_STANDOFF};
 
 pub const DT: f32 = 1.0 / 60.0;
 const GRAVITY: f32 = 18.0;
@@ -278,7 +278,12 @@ impl Car {
                 continue;
             }
             let wall = obstacle.lateral;
-            let inner = wall.abs() - BODY_HALF_WIDTH;
+            let standoff = if obstacle.trees {
+                TREELINE_STANDOFF
+            } else {
+                0.0
+            };
+            let inner = wall.abs() - standoff - BODY_HALF_WIDTH;
             let outer = wall.abs() + obstacle.thickness + BODY_HALF_WIDTH;
             let distance = lateral * side;
             if distance <= inner || distance >= outer {

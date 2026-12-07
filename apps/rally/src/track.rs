@@ -396,6 +396,9 @@ const BARRIER_THICKNESS: f32 = 0.3;
 const BARRIER_OFFSET: f32 = 0.3;
 const BARRIER_CURVATURE: f32 = 1.0 / 30.0;
 pub const TREELINE_HEIGHT: f32 = 12.0;
+const TREELINE_MARGIN: f32 = 0.5;
+pub const TREELINE_STANDOFF: f32 =
+    crate::landscape::RAINFOREST_SIZE.0 * crate::world::FRINGE_SCALE * 0.5 + TREELINE_MARGIN;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Obstacle {
