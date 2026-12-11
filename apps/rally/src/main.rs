@@ -131,6 +131,10 @@ fn requested_mode() -> Option<Mode> {
 const SPLITS: usize = 4;
 const FINISH_HOLD: f32 = 1.0;
 const FINISH_THROTTLE: f32 = 0.7;
+const TUNNEL_CAMERA_MARGIN: f32 = 0.8;
+const TUNNEL_CAMERA_CEILING: f32 = 1.0;
+const TUNNEL_CAMERA_EXIT: usize = 2;
+const TUNNEL_CAMERA_BLEND: f32 = 3.0;
 const STRANDED_SPEED: f32 = 1.0;
 const STRANDED_DISTANCE: f32 = 15.0;
 const STRANDED_TIME: f32 = 3.0;
@@ -474,6 +478,10 @@ fn time_delta(seconds: f32) -> String {
     format!("{sign}{:.2}", seconds.abs())
 }
 
+fn stage_seed() -> u64 {
+    requested_seed().unwrap_or_else(new_seed)
+}
+
 fn new_seed() -> u64 {
     let now = web_time::SystemTime::now()
         .duration_since(web_time::UNIX_EPOCH)
@@ -631,6 +639,12 @@ impl Rally {
             self.clock = rng::hash_float(self.seed ^ SPRINT_CLOCK_SALT, start_index as u64, 0);
         }
         self.world.sprint = (self.mode == Mode::Sprint).then_some((start_index, finish_index));
+        self.world.splits = match self.mode {
+            Mode::Sprint => (1..SPLITS)
+                .map(|split| start_index + (finish_index - start_index) * split / SPLITS)
+                .collect(),
+            _ => Vec::new(),
+        };
         self.sprint = Sprint {
             start,
             finish: Track::distance(finish_index),
@@ -695,11 +709,7 @@ impl Rally {
     }
 
     fn recover_autopilot(&mut self) {
-        let off_road = self
-            .track
-            .terrain(self.car.x, self.car.z)
-            .road
-            .is_none_or(|road| road.distance > STRANDED_DISTANCE);
+        let off_road = self.car.lateral.abs() > STRANDED_DISTANCE;
         let stranded = self.car.speed().abs() < STRANDED_SPEED || off_road;
         self.stranded = if stranded { self.stranded + DT } else { 0.0 };
         if self.stranded > STRANDED_TIME || self.car.upturned > UPTURNED_RESET {
@@ -1204,6 +1214,40 @@ impl Rally {
             if hit.tunnel && car.y < hit.height + track::TUNNEL_HEIGHT {
                 y = y.min(hit.height + track::TUNNEL_HEIGHT - 0.6);
             }
+        }
+        let position = car.index as f32 + car.along;
+        let behind = (position - back / track::SAMPLE).max(0.0);
+        let blend = self
+            .track
+            .tunnels
+            .iter()
+            .map(|tunnel| {
+                let entry =
+                    (position - (tunnel.start as f32 - TUNNEL_CAMERA_BLEND)) / TUNNEL_CAMERA_BLEND;
+                let exit = ((tunnel.end + TUNNEL_CAMERA_EXIT) as f32 + TUNNEL_CAMERA_BLEND
+                    - position)
+                    / TUNNEL_CAMERA_BLEND;
+                entry.min(exit).clamp(0.0, 1.0)
+            })
+            .fold(0.0f32, f32::max);
+        if blend > 0.0 && !title {
+            let index = behind as usize;
+            let t = behind.fract();
+            let (a, b) = (self.track.sample(index), self.track.sample(index + 1));
+            let lerp = |from: f32, to: f32| from + (to - from) * t;
+            let limit = (self.track.half_width(index) - TUNNEL_CAMERA_MARGIN).max(0.0);
+            let lateral = car.lateral.clamp(-limit, limit);
+            let (ar, br) = (a.right(), b.right());
+            let (rx, rz) = (lerp(ar.0, br.0), lerp(ar.1, br.1));
+            let road_y = lerp(a.y, b.y);
+            let path_x = lerp(a.x, b.x) + rx * lateral;
+            let path_z = lerp(a.z, b.z) + rz * lateral;
+            let path_y = (car.y + height)
+                .min(road_y + track::TUNNEL_HEIGHT - TUNNEL_CAMERA_CEILING)
+                .max(road_y + 1.2);
+            x += (path_x - x) * blend;
+            z += (path_z - z) * blend;
+            y += (path_y - y) * blend;
         }
         let mut rng = Rng::new(self.frame as u64);
         if self.shake > 0.0 {
@@ -1727,7 +1771,7 @@ impl Game for Rally {
             self.renderer.fog_enabled = !self.renderer.fog_enabled;
         }
         if input.just_pressed(Key::Escape) && self.state != State::Title {
-            self.restart(new_seed());
+            self.restart(stage_seed());
             self.state = State::Title;
             return;
         }
@@ -1902,7 +1946,7 @@ impl Game for Rally {
                 let elapsed = elapsed + DT;
                 self.state = State::TimeUp(elapsed);
                 if confirm && elapsed > 1.0 {
-                    self.restart(new_seed());
+                    self.restart(stage_seed());
                     self.state = State::Title;
                     return;
                 }
@@ -2243,15 +2287,107 @@ fn draw_shadow(renderer: &mut Renderer, car: &Car, world: &World, track: &Track,
 }
 
 fn main() {
-    psxel_engine::run(
-        "PSX Rally",
-        Rally::new(requested_seed().unwrap_or_else(new_seed)),
-    );
+    psxel_engine::run("PSX Rally", Rally::new(stage_seed()));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tunnel_camera_moves_smoothly() {
+        let input = Input::default();
+        let mut rally = Rally::new(89022);
+        rally.track.ensure(700);
+        let tunnel = rally.track.tunnels[0];
+        let sample = rally.track.sample(tunnel.start - 20);
+        rally.car.x = sample.x;
+        rally.car.z = sample.z;
+        rally.car.reset_to_track(&rally.track);
+        rally.camera_heading = rally.car.heading;
+        rally.mode = Mode::EnjoyTheScenery;
+        rally.state = State::Racing;
+        rally.autopilot = true;
+        let mut previous: Option<(f32, f32, f32)> = None;
+        let mut worst = 0.0f32;
+        while rally.car.index < tunnel.end + 20 && rally.frame < 60 * 60 {
+            rally.update(&input);
+            let camera = (rally.camera.x, rally.camera.y, rally.camera.z);
+            if let Some(last) = previous {
+                let step = ((camera.0 - last.0).powi(2)
+                    + (camera.1 - last.1).powi(2)
+                    + (camera.2 - last.2).powi(2))
+                .sqrt();
+                worst = worst.max(step);
+            }
+            previous = Some(camera);
+        }
+        assert!(rally.car.index >= tunnel.end + 20);
+        assert!(worst < 1.5, "camera jumped {worst}");
+    }
+
+    #[test]
+    fn tunnel_camera_stays_in_the_bore() {
+        let mut checked = 0;
+        for seed in [89022u64, 1, 2, 3, 4, 5] {
+            let mut rally = Rally::new(seed);
+            rally.track.ensure(3000);
+            rally.state = State::Racing;
+            let tunnels: Vec<_> = rally.track.tunnels.clone();
+            for tunnel in tunnels {
+                for index in (tunnel.start + 3..tunnel.end).step_by(4) {
+                    let sample = rally.track.sample(index);
+                    rally.car.x = sample.x;
+                    rally.car.z = sample.z;
+                    rally.car.y = sample.y + 0.3;
+                    rally.car.heading = sample.heading;
+                    rally.car.velocity = (0.0, 0.0);
+                    rally.car.index = index;
+                    rally.car.update(Controls::default(), &mut rally.track);
+                    rally.camera_heading = rally.car.heading + 0.9;
+                    rally.update_camera();
+                    let camera = rally.camera;
+                    let (at, _, lateral) = rally.track.locate(camera.x, camera.z, index);
+                    let road = rally.track.sample(at);
+                    assert!(
+                        lateral.abs() < rally.track.half_width(at),
+                        "seed {seed} index {index}: lateral {lateral}"
+                    );
+                    assert!(
+                        camera.y < road.y + track::TUNNEL_HEIGHT,
+                        "seed {seed} index {index}: height {}",
+                        camera.y - road.y
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 20, "{checked}");
+    }
+
+    #[test]
+    fn attract_mode_drives_through_tunnels() {
+        let input = Input::default();
+        let mut rally = Rally::new(89022);
+        rally.track.ensure(700);
+        let tunnel = rally.track.tunnels[0];
+        let sample = rally.track.sample(tunnel.start - 16);
+        rally.car.x = sample.x;
+        rally.car.z = sample.z;
+        rally.car.reset_to_track(&rally.track);
+        let mut last = rally.car.index;
+        for _ in 0..60 * 40 {
+            rally.update(&input);
+            assert!(rally.car.index + 5 >= last, "reset back from {last}");
+            last = rally.car.index;
+        }
+        assert!(
+            rally.car.index > tunnel.end + 20,
+            "{} {}",
+            rally.car.index,
+            tunnel.end
+        );
+    }
 
     #[test]
     fn sprint_fences_stop_the_car() {

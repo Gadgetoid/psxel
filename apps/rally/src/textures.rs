@@ -29,6 +29,7 @@ pub struct Atlas {
     pub banner: Image,
     pub start_banner: Image,
     pub finish_banner: Image,
+    pub split_boards: [Image; 3],
     pub large_font: Image,
     pub dial: crate::dial::Dial,
     pub stone: Image,
@@ -135,6 +136,20 @@ fn banner_canvas(glyphs: &[u8], text: &str) -> Canvas {
         }
     }
     banner
+}
+
+fn numeral_board(count: i32) -> Canvas {
+    let mut board = Canvas::new(16, 16);
+    board.rect(0, 0, 16, 16, 2);
+    board.rect(1, 1, 14, 14, 3);
+    let width = count * 2 + (count - 1) * 2;
+    let left = (16 - width) / 2;
+    for bar in 0..count {
+        board.rect(left + bar * 4, 4, 2, 8, 1);
+    }
+    board.rect(left - 1, 3, width + 2, 1, 1);
+    board.rect(left - 1, 12, width + 2, 1, 1);
+    board
 }
 
 fn image(slot: Slot, u: u8, v: u8, width: u8, height: u8) -> Image {
@@ -543,6 +558,9 @@ impl Atlas {
         banner_canvas(&glyphs, "CHECKPOINT").blit(vram, 128, 64);
         banner_canvas(&glyphs, "START").blit(vram, 0, 96);
         banner_canvas(&glyphs, "FINISH").blit(vram, 0, 112);
+        numeral_board(1).blit(vram, 64, 64);
+        numeral_board(2).blit(vram, 80, 64);
+        numeral_board(3).blit(vram, 64, 80);
 
         let mut stone = noise_texture(seed ^ 6, 64, 1, false);
         let mut crack_rng = Rng::new(seed ^ 7);
@@ -648,6 +666,11 @@ impl Atlas {
             banner: image(Slot::Banner, 128, 64, 128, 16),
             start_banner: image(Slot::Banner, 0, 96, 128, 16),
             finish_banner: image(Slot::Banner, 0, 112, 128, 16),
+            split_boards: [
+                image(Slot::Banner, 64, 64, 16, 16),
+                image(Slot::Banner, 80, 64, 16, 16),
+                image(Slot::Banner, 64, 80, 16, 16),
+            ],
             large_font: type_image(0, 0),
             dial: crate::dial::build(vram),
             stone: image(Slot::Stone, 128, 80, 63, 63),

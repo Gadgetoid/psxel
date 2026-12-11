@@ -234,6 +234,10 @@ pub struct Particle {
 }
 
 const GATE_AHEAD: usize = 2;
+const A_FRAME_WIDTH: f32 = 0.8;
+const A_FRAME_HEIGHT: f32 = 0.9;
+const A_FRAME_SPLAY: f32 = 0.3;
+const A_FRAME_BACK: f32 = 0.45;
 const ENCLOSURE: usize = 15;
 const FENCE_SETBACK: f32 = 1.2;
 const FENCE_TOP: f32 = 1.0;
@@ -262,6 +266,7 @@ pub struct World {
     ripple: (f32, f32),
     rng: Rng,
     pub sprint: Option<(usize, usize)>,
+    pub splits: Vec<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -375,6 +380,7 @@ impl World {
             ripple: (0.0, 0.0),
             rng,
             sprint: None,
+            splits: Vec::new(),
         }
     }
 
@@ -3099,6 +3105,27 @@ impl World {
                     );
                 }
             }
+            if let Some(split) = self.splits.iter().position(|&split| split == index) {
+                let sample = track.sample(index);
+                for side in [-1.0f32, 1.0] {
+                    let lateral = side * (track.shoulder(index) + SIGN_SETBACK);
+                    let (x, z) = sample.offset(lateral);
+                    if track.riverbed(x, z) {
+                        continue;
+                    }
+                    let y = self.landscape.height_at(track, x, z);
+                    let glow = lighting.reflection(x, z);
+                    let band = (band_at(x, z) as f32 * (1.0 - glow)).round() as u8;
+                    let image = atlas.split_boards[split.min(2)].in_fog_band(band);
+                    self.a_frame(
+                        renderer,
+                        &image,
+                        &sample,
+                        [x, y, z],
+                        lerp_rgb(lighting.lit_by_beam(lit, x, z), REFLECT_COLOR, glow),
+                    );
+                }
+            }
             if let Some((start, finish)) = self.sprint {
                 let gate_at = [start + GATE_AHEAD, finish];
                 for (gate, banner) in gate_at
@@ -3500,6 +3527,46 @@ impl World {
             }
         }
         solids
+    }
+
+    fn a_frame(
+        &self,
+        renderer: &mut Renderer,
+        image: &Image,
+        sample: &crate::track::Sample,
+        base: [f32; 3],
+        color: Rgb,
+    ) {
+        renderer.set_object(world_to_psx(base[0], base[1], base[2]), Mat3Fx12::IDENTITY);
+        renderer.force_otz = Some(renderer.depth_of(Vec3i16::default()) as u32);
+        let (rx, rz) = sample.right();
+        let (fx, fz) = sample.forward();
+        let point = |across: f32, ahead: f32, up: f32| {
+            Vec3i16::new(
+                units(rx * across + fx * ahead) as i16,
+                -units(up) as i16,
+                units(rz * across + fz * ahead) as i16,
+            )
+        };
+        let half = A_FRAME_WIDTH * 0.5;
+        let (u0, u1) = (image.u, image.u + image.width - 1);
+        let (v0, v1) = (image.v, image.v + image.height - 1);
+        let front = [
+            Point::new(point(-half, 0.0, A_FRAME_HEIGHT), color, (u0, v0)),
+            Point::new(point(half, 0.0, A_FRAME_HEIGHT), color, (u1, v0)),
+            Point::new(point(-half, -A_FRAME_SPLAY, 0.0), color, (u0, v1)),
+            Point::new(point(half, -A_FRAME_SPLAY, 0.0), color, (u1, v1)),
+        ];
+        renderer.polygon(&front, Surface::textured(image.texture).tinted(color), 0, 1);
+        let back = scale_rgb(color, A_FRAME_BACK);
+        let rear = [
+            Point::new(point(-half, 0.0, A_FRAME_HEIGHT), back, (0, 0)),
+            Point::new(point(half, 0.0, A_FRAME_HEIGHT), back, (0, 0)),
+            Point::new(point(-half, A_FRAME_SPLAY, 0.0), back, (0, 0)),
+            Point::new(point(half, A_FRAME_SPLAY, 0.0), back, (0, 0)),
+        ];
+        renderer.polygon(&rear, Surface::flat(), 2, 1);
+        renderer.force_otz = None;
     }
 
     #[allow(clippy::too_many_arguments)]
