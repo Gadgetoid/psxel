@@ -543,6 +543,7 @@ const DECK_RISE: f32 = 3.0;
 const DECK_STEP_UP: f32 = 1.2;
 const DECK_BLEND: f32 = 1.0;
 const DECK_EDGE: f32 = 0.3;
+const BORE_EDGE: f32 = 1.5;
 const CAMBER_GAIN: f32 = 1.6;
 const CAMBER_MAX: f32 = 0.085;
 const CAMBER_FADE: f32 = 5.0;
@@ -1081,8 +1082,11 @@ impl Track {
             for index in low..high {
                 let point = self.project(index, x, z);
                 let half = self.half_width(point.index);
+                let wedge = point.t >= 1.0
+                    && self.is_structure(point.index + 1)
+                    && self.project_segment(point.index + 1, x, z).along < 0.0;
                 if !self.is_structure(point.index)
-                    || point.overshoot > 0.01
+                    || (point.overshoot > 0.01 && !wedge)
                     || point.lateral.abs() > half + STRUCTURE_KERB + margin
                 {
                     continue;
@@ -1295,7 +1299,17 @@ impl Track {
             {
                 (hit.height, Some(hit.road))
             }
-            _ => (terrain.height, terrain.road),
+            _ => match self.structure_below(x, z, BORE_EDGE, y + DECK_STEP_UP) {
+                Some(hit)
+                    if hit.tunnel
+                        && hit.height < y + DECK_STEP_UP
+                        && y < hit.height + TUNNEL_HEIGHT
+                        && terrain.height > hit.height =>
+                {
+                    (hit.height, Some(hit.road))
+                }
+                _ => (terrain.height, terrain.road),
+            },
         }
     }
 

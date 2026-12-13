@@ -135,6 +135,7 @@ const TUNNEL_CAMERA_MARGIN: f32 = 0.8;
 const TUNNEL_CAMERA_CEILING: f32 = 1.0;
 const TUNNEL_CAMERA_EXIT: usize = 2;
 const TUNNEL_CAMERA_BLEND: f32 = 3.0;
+const TUNNEL_CAMERA_DROP: f32 = 2.0;
 const STRANDED_SPEED: f32 = 1.0;
 const STRANDED_DISTANCE: f32 = 15.0;
 const STRANDED_TIME: f32 = 3.0;
@@ -1202,7 +1203,7 @@ impl Rally {
         let side = lateral.signum();
         if let Some(wall) = self.track.treeline(index, side) {
             let over = lateral.abs() - (wall.abs() - CAMERA_TREELINE);
-            if over > 0.0 {
+            if over > 0.0 && car.lateral * side < wall.abs() {
                 let (rx, rz) = self.track.sample(index).right();
                 x -= rx * side * over;
                 z -= rz * side * over;
@@ -1216,8 +1217,7 @@ impl Rally {
             }
         }
         let position = car.index as f32 + car.along;
-        let behind = (position - back / track::SAMPLE).max(0.0);
-        let blend = self
+        let span = self
             .track
             .tunnels
             .iter()
@@ -1230,24 +1230,33 @@ impl Rally {
                 entry.min(exit).clamp(0.0, 1.0)
             })
             .fold(0.0f32, f32::max);
+        let car_road = self.track.sample(car.index);
+        let car_road_y = car_road.y + (self.track.sample(car.index + 1).y - car_road.y) * car.along;
+        let beside =
+            (track::STRUCTURE_KERB + TUNNEL_CAMERA_MARGIN + self.track.half_width(car.index)
+                - car.lateral.abs())
+                / TUNNEL_CAMERA_MARGIN;
+        let below = (car.y - car_road_y + TUNNEL_CAMERA_DROP) / TUNNEL_CAMERA_DROP;
+        let blend = span * beside.min(below).clamp(0.0, 1.0);
         if blend > 0.0 && !title {
-            let index = behind as usize;
-            let t = behind.fract();
+            let (index, t, _) = self.track.locate(x, z, car.index);
             let (a, b) = (self.track.sample(index), self.track.sample(index + 1));
             let lerp = |from: f32, to: f32| from + (to - from) * t;
-            let limit = (self.track.half_width(index) - TUNNEL_CAMERA_MARGIN).max(0.0);
-            let lateral = car.lateral.clamp(-limit, limit);
             let (ar, br) = (a.right(), b.right());
             let (rx, rz) = (lerp(ar.0, br.0), lerp(ar.1, br.1));
+            let length = rx.hypot(rz);
+            let (rx, rz) = (rx / length, rz / length);
+            let (road_x, road_z) = (lerp(a.x, b.x), lerp(a.z, b.z));
             let road_y = lerp(a.y, b.y);
-            let path_x = lerp(a.x, b.x) + rx * lateral;
-            let path_z = lerp(a.z, b.z) + rz * lateral;
-            let path_y = (car.y + height)
+            let lateral = (x - road_x) * rx + (z - road_z) * rz;
+            let limit = (self.track.half_width(index) - TUNNEL_CAMERA_MARGIN).max(0.0);
+            let correction = lateral.clamp(-limit, limit) - lateral;
+            let bore_y = y
                 .min(road_y + track::TUNNEL_HEIGHT - TUNNEL_CAMERA_CEILING)
                 .max(road_y + 1.2);
-            x += (path_x - x) * blend;
-            z += (path_z - z) * blend;
-            y += (path_y - y) * blend;
+            x += rx * correction * blend;
+            z += rz * correction * blend;
+            y += (bore_y - y) * blend;
         }
         let mut rng = Rng::new(self.frame as u64);
         if self.shake > 0.0 {
@@ -2363,6 +2372,194 @@ mod tests {
             }
         }
         assert!(checked > 20, "{checked}");
+    }
+
+    #[test]
+    fn tunnel_portals_stop_the_car() {
+        for seed in [89022u64, 2] {
+            let mut track = Track::new(seed);
+            track.ensure(3000);
+            let tunnels: Vec<_> = track.tunnels.clone();
+            for tunnel in tunnels.iter().take(3) {
+                for side in [-1.0f32, 1.0] {
+                    let sample = track.sample(tunnel.start - 4);
+                    let mut car = Car::new(&track);
+                    let (x, z) = sample.offset(side * (track.half_width(tunnel.start) + 1.5));
+                    car.x = x;
+                    car.z = z;
+                    car.y = track.surface(x, z, sample.y + 2.0).0;
+                    car.index = tunnel.start - 4;
+                    car.heading = sample.heading;
+                    let (fx, fz) = car.forward();
+                    car.velocity = (fx * 18.0, fz * 18.0);
+                    let mut worst = 0.0f32;
+                    for _ in 0..60 {
+                        car.update(
+                            Controls {
+                                throttle: 1.0,
+                                steer: 0.0,
+                                handbrake: false,
+                            },
+                            &mut track,
+                        );
+                        worst = worst.max(car.y - track.sample(car.index).y);
+                    }
+                    assert!(
+                        worst < 1.2,
+                        "seed {seed} tunnel {} side {side}: {worst}",
+                        tunnel.start
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tunnel_walls_do_not_launch_the_car() {
+        let mut checked = 0;
+        for seed in [89022u64, 1, 2, 3, 4, 5] {
+            let mut track = Track::new(seed);
+            track.ensure(3000);
+            let tunnels: Vec<_> = track.tunnels.clone();
+            for tunnel in tunnels {
+                for index in (tunnel.start + 3..tunnel.end.saturating_sub(6)).step_by(5) {
+                    for side in [-1.0f32, 1.0] {
+                        for angle in [0.3f32, 0.7, 1.2] {
+                            let sample = track.sample(index);
+                            let mut car = Car::new(&track);
+                            car.x = sample.x;
+                            car.z = sample.z;
+                            car.y = sample.y;
+                            car.index = index;
+                            car.heading = sample.heading + side * angle;
+                            let (fx, fz) = car.forward();
+                            car.velocity = (fx * 18.0, fz * 18.0);
+                            for _ in 0..90 {
+                                car.update(
+                                    Controls {
+                                        throttle: 1.0,
+                                        steer: 0.0,
+                                        handbrake: false,
+                                    },
+                                    &mut track,
+                                );
+                                let road = track.sample(car.index);
+                                assert!(
+                                    car.y - road.y < 1.0,
+                                    "seed {seed} index {index} side {side} angle {angle}: {}",
+                                    car.y - road.y
+                                );
+                            }
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 20, "{checked}");
+    }
+
+    fn gallery_camera_jerk(seed: u64) -> f32 {
+        let mut rally = Rally::new(seed);
+        rally.track.ensure(3000);
+        let tunnel = *rally
+            .track
+            .tunnels
+            .iter()
+            .find(|tunnel| matches!(tunnel.style, track::TunnelStyle::Gallery(_)))
+            .unwrap();
+        let sample = rally.track.sample(tunnel.start - 12);
+        rally.car.x = sample.x;
+        rally.car.z = sample.z;
+        rally.car.y = sample.y;
+        rally.car.index = tunnel.start - 12;
+        rally.car.heading = sample.heading;
+        rally.camera_heading = sample.heading;
+        rally.state = State::Racing;
+        let mut previous: Option<(f32, f32, f32)> = None;
+        let mut step: Option<(f32, f32, f32)> = None;
+        let mut worst = 0.0f32;
+        let mut frame = 0;
+        while rally.car.index < tunnel.end + 8 && frame < 60 * 30 {
+            let mut controls = rally.autopilot_controls();
+            controls.steer = (controls.steer + (frame as f32 * 0.1).sin() * 0.6).clamp(-1.0, 1.0);
+            controls.throttle = controls.throttle.min(0.6);
+            rally.car.update(controls, &mut rally.track);
+            rally.update_camera();
+            let camera = (
+                rally.camera.x - rally.car.x,
+                rally.camera.y - rally.car.y,
+                rally.camera.z - rally.car.z,
+            );
+            if let Some(last) = previous {
+                let now = (camera.0 - last.0, camera.1 - last.1, camera.2 - last.2);
+                if let Some(before) = step {
+                    let change: (f32, f32, f32) =
+                        (now.0 - before.0, now.1 - before.1, now.2 - before.2);
+                    let size = (change.0.powi(2) + change.1.powi(2) + change.2.powi(2)).sqrt();
+                    worst = worst.max(size);
+                }
+                step = Some(now);
+            }
+            previous = Some(camera);
+            frame += 1;
+        }
+        assert!(
+            rally.car.index >= tunnel.end + 8,
+            "stuck at {}",
+            rally.car.index
+        );
+        worst
+    }
+
+    #[test]
+    fn gallery_camera_follows_a_weaving_car_smoothly() {
+        for seed in [89022u64, 2] {
+            let worst = gallery_camera_jerk(seed);
+            assert!(worst < 0.3, "seed {seed}: camera jerked {worst}");
+        }
+    }
+
+    #[test]
+    fn tunnel_camera_ignores_cars_below_galleries() {
+        let mut checked = 0;
+        for seed in [89022u64, 1, 2, 3, 4, 5] {
+            let mut rally = Rally::new(seed);
+            rally.track.ensure(3000);
+            rally.state = State::Racing;
+            let tunnels: Vec<_> = rally.track.tunnels.clone();
+            for tunnel in tunnels {
+                let track::TunnelStyle::Gallery(open) = tunnel.style else {
+                    continue;
+                };
+                for index in (tunnel.start..tunnel.end).step_by(3) {
+                    let sample = rally.track.sample(index);
+                    let lateral = open * (rally.track.half_width(index) + 8.0);
+                    let (x, z) = sample.offset(lateral);
+                    let ground = rally.track.surface(x, z, sample.y - 3.0).0;
+                    if ground > sample.y - 4.0 {
+                        continue;
+                    }
+                    rally.car.x = x;
+                    rally.car.z = z;
+                    rally.car.y = ground;
+                    rally.car.index = index;
+                    rally.car.along = 0.0;
+                    rally.car.lateral = lateral;
+                    rally.car.heading = sample.heading;
+                    rally.camera_heading = sample.heading;
+                    rally.update_camera();
+                    let camera = rally.camera;
+                    let (at, _, camera_lateral) = rally.track.locate(camera.x, camera.z, index);
+                    let road = rally.track.sample(at);
+                    let in_bore = camera_lateral.abs() < rally.track.half_width(at) + 1.0
+                        && camera.y > road.y - 1.0;
+                    assert!(!in_bore, "seed {seed} index {index}: camera in the gallery");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 5, "{checked}");
     }
 
     #[test]

@@ -22,6 +22,7 @@ const WALL_BOUNCE: f32 = 0.3;
 const WALL_SCRUB: f32 = 0.3;
 const WALL_GLANCE: f32 = 0.12;
 const MAX_CLIMB: f32 = 8.0;
+const PORTAL_STEP: f32 = 1.5;
 const LAUNCH_G: f32 = 1.4;
 const LAUNCH_SPEED: f32 = 8.0;
 const ICE_GRIP: f32 = 0.35;
@@ -316,6 +317,41 @@ impl Car {
                 events.impact = events.impact.max(into);
             }
         }
+    }
+
+    fn collide_with_portals(&mut self, track: &Track, events: &mut Events) {
+        let (fx, fz) = self.forward();
+        let (rx, rz) = self.right();
+        let sample = track.sample(track.locate(self.x, self.z, self.index).0);
+        let (ax, az) = sample.forward();
+        let mut face = 0.0f32;
+        for (forward, side) in [
+            (WHEEL_OFFSET_FORWARD, -WHEEL_OFFSET_SIDE),
+            (WHEEL_OFFSET_FORWARD, WHEEL_OFFSET_SIDE),
+            (-WHEEL_OFFSET_FORWARD, -WHEEL_OFFSET_SIDE),
+            (-WHEEL_OFFSET_FORWARD, WHEEL_OFFSET_SIDE),
+        ] {
+            let (dx, dz) = (fx * forward + rx * side, fz * forward + rz * side);
+            let (x, z) = (self.x + dx, self.z + dz);
+            if track.surface(x, z, self.y).0 > self.y + PORTAL_STEP && track.tunnel_hill(x, z) {
+                face += dx * ax + dz * az;
+            }
+        }
+        if face == 0.0 {
+            return;
+        }
+        let normal = face.signum();
+        let into = (self.velocity.0 * ax + self.velocity.1 * az) * normal;
+        if into <= 0.0 {
+            return;
+        }
+        self.x -= self.velocity.0 * DT;
+        self.z -= self.velocity.1 * DT;
+        self.velocity.0 -= ax * normal * into * (1.0 + WALL_BOUNCE);
+        self.velocity.1 -= az * normal * into * (1.0 + WALL_BOUNCE);
+        self.scrub(into);
+        self.glance(sample.right());
+        events.impact = events.impact.max(into);
     }
 
     pub fn forward(&self) -> (f32, f32) {
@@ -644,7 +680,22 @@ impl Car {
         if let Some(hit) = track.structure_at(self.x, self.z, 3.0) {
             let limit = track.half_width(hit.road.index) + STRUCTURE_KERB - BODY_HALF_WIDTH;
             let excess = hit.road.lateral.abs() - limit;
-            if excess > 0.0 && (self.y - hit.height).abs() < 2.5 {
+            let (previous_x, previous_z) =
+                (self.x - self.velocity.0 * DT, self.z - self.velocity.1 * DT);
+            let entering = hit.tunnel
+                && track
+                    .structure_at(previous_x, previous_z, 3.0)
+                    .is_none_or(|previous| !previous.tunnel);
+            if excess > 0.0 && (self.y - hit.height).abs() < 2.5 && entering {
+                let (ax, az) = track.sample(hit.road.index).forward();
+                let into = self.velocity.0 * ax + self.velocity.1 * az;
+                self.x = previous_x;
+                self.z = previous_z;
+                self.velocity.0 -= ax * into * (1.0 + WALL_BOUNCE);
+                self.velocity.1 -= az * into * (1.0 + WALL_BOUNCE);
+                self.scrub(into.abs());
+                events.impact = events.impact.max(into.abs());
+            } else if excess > 0.0 && (self.y - hit.height).abs() < 2.5 {
                 let (rx, rz) = track.sample(hit.road.index).right();
                 let side = hit.road.lateral.signum();
                 self.x -= rx * side * excess;
@@ -661,6 +712,7 @@ impl Car {
         }
 
         self.collide_with_walls(track, &mut events);
+        self.collide_with_portals(track, &mut events);
         let (fx, fz) = self.forward();
         let (rx, rz) = self.right();
         let wheel = |forward: f32, side: f32| {
