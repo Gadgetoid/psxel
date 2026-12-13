@@ -123,18 +123,18 @@ pub fn words(track: &Track, note: &PaceNote) -> Vec<Word> {
             direction: turn,
             severity: 0,
         } => {
-            words.extend([Word::Caution, Word::Hairpin, direction(turn)]);
+            words.extend([Word::Hairpin, direction(turn)]);
         }
         NoteKind::Turn {
             direction: turn,
             severity,
         } => {
-            if note.caution() {
-                words.push(Word::Caution);
-            }
             if severity == 1 && square(track, note) {
                 words.extend([Word::Square, direction(turn)]);
             } else {
+                if note.caution() {
+                    words.push(Word::Caution);
+                }
                 words.extend([direction(turn), NUMBERS[(severity as usize - 1).min(5)]]);
             }
         }
@@ -183,7 +183,10 @@ pub fn chained(track: &Track, first: usize, limit: usize) -> (Vec<Word>, usize) 
         .get(first + used)
         .filter(|note| note.start < limit)
     {
-        words.extend(self::words(track, note));
+        let call = self::words(track, note);
+        let repeated =
+            used > 0 && words.contains(&Word::Caution) && call.first() == Some(&Word::Caution);
+        words.extend(call.into_iter().skip(usize::from(repeated)));
         used += 1;
         let next = track
             .notes
@@ -231,6 +234,8 @@ mod tests {
                     linked += 1;
                     assert!(words.contains(&Word::Into));
                 }
+                let cautions = words.iter().filter(|word| **word == Word::Caution).count();
+                assert!(cautions <= 1, "seed {seed} note {first}: {words:?}");
             }
             let limit = track.notes[track.notes.len() / 2].start;
             let (_, used) = chained(&track, 0, limit);
