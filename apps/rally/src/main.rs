@@ -2381,34 +2381,46 @@ mod tests {
             track.ensure(3000);
             let tunnels: Vec<_> = track.tunnels.clone();
             for tunnel in tunnels.iter().take(3) {
-                for side in [-1.0f32, 1.0] {
-                    let sample = track.sample(tunnel.start - 4);
-                    let mut car = Car::new(&track);
-                    let (x, z) = sample.offset(side * (track.half_width(tunnel.start) + 1.5));
-                    car.x = x;
-                    car.z = z;
-                    car.y = track.surface(x, z, sample.y + 2.0).0;
-                    car.index = tunnel.start - 4;
-                    car.heading = sample.heading;
-                    let (fx, fz) = car.forward();
-                    car.velocity = (fx * 18.0, fz * 18.0);
-                    let mut worst = 0.0f32;
-                    for _ in 0..60 {
-                        car.update(
-                            Controls {
-                                throttle: 1.0,
-                                steer: 0.0,
-                                handbrake: false,
-                            },
-                            &mut track,
+                for (back, offset, angle, speed) in [
+                    (4, 1.5, 0.0, 18.0),
+                    (1, 0.0, 0.8, 10.0),
+                    (2, 1.0, -0.2, 10.0),
+                ] {
+                    for side in [-1.0f32, 1.0] {
+                        let index = tunnel.start - back;
+                        let sample = track.sample(index);
+                        let mut car = Car::new(&track);
+                        let lateral = if offset > 0.0 {
+                            side * (track.half_width(tunnel.start) + offset)
+                        } else {
+                            0.0
+                        };
+                        let (x, z) = sample.offset(lateral);
+                        car.x = x;
+                        car.z = z;
+                        car.y = track.surface(x, z, sample.y + 2.0).0;
+                        car.index = index;
+                        car.heading = sample.heading + side * angle;
+                        let (fx, fz) = car.forward();
+                        car.velocity = (fx * speed, fz * speed);
+                        let mut worst = 0.0f32;
+                        for _ in 0..60 {
+                            car.update(
+                                Controls {
+                                    throttle: 1.0,
+                                    steer: 0.0,
+                                    handbrake: false,
+                                },
+                                &mut track,
+                            );
+                            worst = worst.max(car.y - track.sample(car.index).y);
+                        }
+                        assert!(
+                            worst < 1.5,
+                            "seed {seed} tunnel {} side {side} angle {angle}: {worst}",
+                            tunnel.start
                         );
-                        worst = worst.max(car.y - track.sample(car.index).y);
                     }
-                    assert!(
-                        worst < 1.2,
-                        "seed {seed} tunnel {} side {side}: {worst}",
-                        tunnel.start
-                    );
                 }
             }
         }

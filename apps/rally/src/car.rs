@@ -716,13 +716,16 @@ impl Car {
         let (fx, fz) = self.forward();
         let (rx, rz) = self.right();
         let wheel = |forward: f32, side: f32| {
-            track
-                .surface(
-                    self.x + fx * forward + rx * side,
-                    self.z + fz * forward + rz * side,
-                    self.y,
-                )
-                .0
+            let (x, z) = (
+                self.x + fx * forward + rx * side,
+                self.z + fz * forward + rz * side,
+            );
+            let height = track.surface(x, z, self.y).0;
+            if height > self.y + PORTAL_STEP && track.tunnel_hill(x, z) {
+                self.y
+            } else {
+                height
+            }
         };
         let (front_left, front_right) = (
             wheel(WHEEL_OFFSET_FORWARD, -WHEEL_OFFSET_SIDE),

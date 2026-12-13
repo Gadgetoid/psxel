@@ -1096,7 +1096,16 @@ impl World {
             let crown = inner.iter().map(|knot| knot.up).fold(0.0, f32::max);
             let dark = scale_rgb([128, 128, 128], TUNNEL_DARK * 2.0);
             if let TunnelStyle::Gallery(open) = tunnel.style {
-                self.draw_gallery(renderer, kit, &path, caps, open, lining, dark);
+                self.draw_gallery(
+                    renderer,
+                    kit,
+                    &path,
+                    (tunnel.start, last),
+                    caps,
+                    open,
+                    lining,
+                    dark,
+                );
             } else {
                 let width = PORTAL_HALF.max(track.half_width(tunnel.start) + FACADE_WING);
                 let outer = facade_knots(&inner, width);
@@ -1295,6 +1304,7 @@ impl World {
         renderer: &mut Renderer,
         kit: &Kit,
         path: &[Frame],
+        tunnel: (usize, usize),
         caps: (bool, bool),
         open: f32,
         lining: Surface,
@@ -1351,31 +1361,10 @@ impl World {
             ]),
         );
         let track = kit.track;
-        let length: f32 = path
-            .windows(2)
-            .map(|pair| (pair[1].x - pair[0].x).hypot(pair[1].z - pair[0].z))
-            .sum();
         let (Some((first, _)), Some((last, _))) = (path[0].road, path[path.len() - 1].road) else {
             return;
         };
-        let pillars = (length / GALLERY_PILLAR_SPACING).round().max(1.0) as usize;
-        for pillar in 0..=pillars {
-            let centre = length * pillar as f32 / pillars as f32;
-            let clear = |metres: f32| {
-                let (index, t) = along(track, first, metres.clamp(0.0, length));
-                if index >= last {
-                    (last, 0.0)
-                } else {
-                    (index, t)
-                }
-            };
-            let span = (
-                clear(centre - GALLERY_PILLAR * 0.5),
-                clear(centre + GALLERY_PILLAR * 0.5),
-            );
-            if span.0 >= span.1 {
-                continue;
-            }
+        for span in gallery_pillars(track, tunnel, (first, last)) {
             let posts = road_path(track, span.0, span.1);
             kit.sweep(
                 renderer,
@@ -4049,6 +4038,38 @@ pub fn fog_tint_from(average: Rgb, fog: Rgb) -> Rgb {
     [0, 1, 2].map(|c| ((fog[c] as u32 * 128) / (average[c] as u32).max(16)).min(255) as u8)
 }
 
+type RoadAt = (usize, f32);
+
+fn gallery_pillars(
+    track: &Track,
+    tunnel: (usize, usize),
+    window: (usize, usize),
+) -> Vec<(RoadAt, RoadAt)> {
+    let (first, last) = window;
+    let length = (tunnel.1 - tunnel.0) as f32 * SAMPLE;
+    let pillars = (length / GALLERY_PILLAR_SPACING).round().max(1.0) as usize;
+    let clear = |metres: f32| {
+        let at = along(track, tunnel.0, metres.clamp(0.0, length));
+        if at.0 < first {
+            (first, 0.0)
+        } else if at.0 >= last {
+            (last, 0.0)
+        } else {
+            at
+        }
+    };
+    (0..=pillars)
+        .map(|pillar| {
+            let centre = length * pillar as f32 / pillars as f32;
+            (
+                clear(centre - GALLERY_PILLAR * 0.5),
+                clear(centre + GALLERY_PILLAR * 0.5),
+            )
+        })
+        .filter(|span| span.0 < span.1)
+        .collect()
+}
+
 fn view_window(track: &Track, camera: &Camera, from_index: usize) -> (usize, usize) {
     let forward = (camera.yaw.sin(), camera.yaw.cos());
     let visible = |index: usize| {
@@ -4176,6 +4197,34 @@ pub fn sun_direction_at(heading_offset: f32, elevation: f32) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gallery_pillars_stay_put_as_the_view_moves() {
+        let mut checked = 0;
+        for seed in 0..8u64 {
+            let mut track = Track::new(seed);
+            track.ensure(3000);
+            for tunnel in track.tunnels.clone() {
+                if !matches!(tunnel.style, TunnelStyle::Gallery(_)) {
+                    continue;
+                }
+                let whole = (tunnel.start, tunnel.end - 1);
+                let full = gallery_pillars(&track, whole, whole);
+                for first in whole.0..whole.1 - 1 {
+                    for last in first + 1..=whole.1 {
+                        let inside =
+                            |span: &(RoadAt, RoadAt)| span.0 .0 > first && span.1 .0 < last;
+                        let clipped = gallery_pillars(&track, whole, (first, last));
+                        let expected: Vec<_> = full.iter().filter(|span| inside(span)).collect();
+                        let found: Vec<_> = clipped.iter().filter(|span| inside(span)).collect();
+                        assert_eq!(expected, found, "seed {seed} window {first}..{last}");
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 100, "{checked}");
+    }
 
     #[test]
     fn cutting_a_hairpin_keeps_the_exit_in_view() {

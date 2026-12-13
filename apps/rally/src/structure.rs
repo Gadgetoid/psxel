@@ -234,6 +234,12 @@ pub fn straight_path(start: [f32; 3], end: [f32; 3], half: f32) -> Vec<Frame> {
         .to_vec()
 }
 
+fn face_uv(point: [f32; 3], outward: [f32; 3], texels: f32) -> (f32, f32) {
+    let length = outward[0].hypot(outward[2]).max(f32::EPSILON);
+    let across = (point[0] * outward[2] - point[2] * outward[0]) / length;
+    (across * texels, -point[1] * texels)
+}
+
 pub fn along(track: &Track, index: usize, metres: f32) -> (usize, f32) {
     let steps = metres / SAMPLE;
     let whole = steps.floor();
@@ -472,10 +478,7 @@ impl Kit<'_> {
                 if level {
                     (point[0] * sweep.texels, point[2] * sweep.texels)
                 } else {
-                    (
-                        (point[0] + point[2]) * sweep.texels,
-                        -point[1] * sweep.texels,
-                    )
+                    face_uv(point, outward, sweep.texels)
                 }
             });
             self.quad(renderer, local, [a, b, c, c], uv, Some(outward), sweep);
@@ -499,12 +502,7 @@ impl Kit<'_> {
                 inner[index],
                 inner[index + 1],
             ];
-            let uv = quad.map(|point| {
-                (
-                    (point[0] + point[2]) * sweep.texels,
-                    -point[1] * sweep.texels,
-                )
-            });
+            let uv = quad.map(|point| face_uv(point, outward, sweep.texels));
             self.quad(renderer, local, quad, uv, Some(outward), sweep);
         }
     }
